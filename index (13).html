@@ -1,0 +1,1170 @@
+<!doctype html>
+<!--
+=====================================================================
+ focusCHAT  ／  このファイル1つで動きます
+=====================================================================
+【Firestoreのルール】
+ Firebaseコンソール →「Database と Storage」→ Firestore Database →「ルール」タブ。
+ 最初から書いてある文字を全部消し、下の RULES_BEGIN と RULES_END の「間」だけを
+ コピーして貼り、「公開」を押してください。（この2行自体は貼りません）
+
+RULES_BEGIN
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===== 共通の判定 =====
+    // このアプリで作られたアカウント（ID@focuschat.example.com）だけをログイン済みとみなす
+    function signedIn() {
+      return request.auth != null
+        && request.auth.token.email.matches('[a-z0-9_]{3,20}@focuschat[.]example[.]com');
+    }
+    function myUname() { return request.auth.token.email.split('@')[0]; }
+
+    // オーナー = ユーザーIDが「syuryo」と完全一致するアカウント
+    function isOwner() { return signedIn() && request.auth.token.email == 'syuryo@focuschat.example.com'; }
+    function isAdmin() { return signedIn() && exists(/databases/$(database)/documents/roles/$(request.auth.uid)); }
+    function isStaff() { return isOwner() || isAdmin(); }
+    function isMod() { return signedIn() && exists(/databases/$(database)/documents/mods/$(request.auth.uid)); }
+    // スレッドのロック・削除ができる人（owner / admin / モデレーター）
+    function canModerate() { return isStaff() || isMod(); }
+
+    // DMの部屋ID「小さいID:大きいID」に、自分が含まれているか
+    function inPair(pair) {
+      return signedIn() && pair.split(':').size() == 2
+        && pair.split(':')[0] != pair.split(':')[1]
+        && myUname() in pair.split(':');
+    }
+
+    function isBanned() { return exists(/databases/$(database)/documents/bans/$(request.auth.uid)); }
+    // 書き込める人（オーナーはBANの対象外）
+    function canWrite() { return signedIn() && (isOwner() || !isBanned()); }
+    // 自分のIDを偽らない（なりすまし防止）
+    function mine() { return request.resource.data.authorId == request.auth.uid && request.resource.data.uname == myUname(); }
+
+    // ===== ユーザー情報（表示名・ID）=====
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.uname == myUname()
+        && request.resource.data.name is string && request.resource.data.name.size() <= 20
+        && request.resource.data.keys().hasOnly(['uname', 'name', 'updatedAt']);
+      allow delete: if signedIn() && request.auth.uid == uid;   // 自分のプロフィールだけ削除できる
+    }
+
+    // ===== 権限(admin) =====
+    match /roles/{uid} {
+      allow read: if true;   // バッジ表示のため誰でも読める（中身はIDと日時だけ）
+      allow create, update, delete: if isOwner();   // adminの任命・解任はオーナーだけ
+    }
+
+    // ===== モデレーター（スレッドのロック・削除だけできる）=====
+    match /mods/{uid} {
+      allow read: if true;   // バッジ表示のため誰でも読める（中身はIDと日時だけ）
+      allow create, update, delete: if isOwner();   // 任命・解任はオーナーだけ
+    }
+
+    // ===== BAN =====
+    match /bans/{uid} {
+      allow get: if isStaff() || (signedIn() && request.auth.uid == uid);
+      allow list: if isStaff();
+      allow create: if request.resource.data.keys().hasOnly(['uname', 'name', 'by', 'at'])
+        && ((isOwner() && uid != request.auth.uid)
+          || (isAdmin() && uid != request.auth.uid
+              && get(/databases/$(database)/documents/users/$(uid)).data.uname != 'syuryo'));   // adminもBANできる（オーナーと自分は除く）
+      allow delete: if isStaff();
+    }
+
+    // ===== 掲示板スレッド =====
+    match /threads/{threadId} {
+      allow read: if true;
+      allow create: if canWrite() && mine()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 60
+        && request.resource.data.get('locked', false) == false
+        && request.resource.data.get('pinned', false) == false;
+      allow update: if
+        // 書き込みによる更新（レス数+1・最終時刻）。ロック中はstaff以外不可
+        (canWrite()
+          && (isStaff() || !resource.data.get('locked', false))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastPostAt', 'postCount'])
+          && request.resource.data.postCount == resource.data.postCount + 1)
+        // ロック／解除は owner・admin・モデレーター
+        || (canModerate()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['locked'])
+          && request.resource.data.locked is bool)
+        // 固定／解除はオーナーだけ
+        || (isOwner()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pinned'])
+          && request.resource.data.pinned is bool);
+      allow delete: if canModerate();
+
+      match /posts/{postId} {
+        allow read: if true;
+        allow create: if canWrite() && mine()
+          && request.resource.data.body is string
+          && request.resource.data.body.size() > 0
+          && request.resource.data.body.size() <= 1000
+          && (isStaff() || !getAfter(/databases/$(database)/documents/threads/$(threadId)).data.get('locked', false));
+        allow delete: if canModerate();
+      }
+    }
+
+    // ===== DM（当事者の2人だけが読み書きできる。管理者も読めない）=====
+    match /dms/{pair} {
+      allow get: if inPair(pair);
+      allow list: if signedIn() && myUname() in resource.data.members;   // 自分が当事者のDMだけ一覧できる
+      allow create: if inPair(pair) && canWrite()
+        && request.resource.data.keys().hasOnly(['members', 'lastText', 'lastAt', 'lastBy', 'seen'])
+        && request.resource.data.members.size() == 2
+        && request.resource.data.members.hasAll(pair.split(':'))
+        && request.resource.data.lastBy == myUname()
+        && request.resource.data.lastText is string && request.resource.data.lastText.size() <= 60;
+      allow update: if inPair(pair)
+        && request.resource.data.members == resource.data.members
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastText', 'lastAt', 'lastBy', 'seen'])
+        && request.resource.data.get('seen', {}).diff(resource.data.get('seen', {})).affectedKeys().hasOnly([myUname()])
+        && request.resource.data.lastText.size() <= 60
+        && (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seen'])      // 既読の更新
+            || (canWrite() && request.resource.data.lastBy == myUname()));                    // 送信
+      match /messages/{msgId} {
+        allow read: if inPair(pair);
+        allow create: if inPair(pair) && canWrite()
+          && request.resource.data.uname == myUname()
+          && request.resource.data.keys().hasOnly(['text', 'uname', 'name', 'createdAt'])
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 500;
+        allow delete: if inPair(pair) && resource.data.uname == myUname();   // 自分のメッセージだけ消せる
+      }
+    }
+
+    // ===== 公式の部屋（オーナーだけが追加・解除）=====
+    match /officialRooms/{code} {
+      allow read: if signedIn();
+      allow create: if isOwner()
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 30
+        && request.resource.data.desc is string && request.resource.data.desc.size() <= 60
+        && request.resource.data.by == myUname()
+        && request.resource.data.keys().hasOnly(['name', 'desc', 'by', 'createdAt']);
+      allow delete: if isOwner();
+    }
+
+    // ===== オープンチャット =====
+    match /rooms/{code} {
+      allow get: if signedIn();
+      allow list: if isStaff();            // 部屋の一覧を見られるのは owner と admin
+      allow create: if canWrite() && mine()
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 30;
+      allow delete: if isStaff();
+
+      match /messages/{msgId} {
+        allow read: if signedIn();
+        allow create: if canWrite() && request.resource.data.uid == request.auth.uid
+          && request.resource.data.uname == myUname()
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 500
+          && request.resource.data.get('replyTo', '') is string
+          && request.resource.data.get('replyTo', '').size() <= 40;
+        allow delete: if isStaff();
+      }
+    }
+  }
+}
+RULES_END
+=====================================================================
+-->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>focusCHAT</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0f1f'/%3E%3Cpath d='M6 12V6h6M20 6h6v6M26 20v6h-6M12 26H6v-6' fill='none' stroke='%23ffbf47' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%236f7dff'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #0b0f1f; --panel: #141a33; --panel2: #1b2347; --ink: #e9edff; --sub: #8f9acb;
+    --line: #28305a; --accent: #6f7dff; --accent-ink: #fff; --focus: #ffbf47; --name: #7fe0c3; --mine: #3441d1;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--ink);
+    background: radial-gradient(900px 380px at 50% -140px, #1f2a68 0%, transparent 70%) no-repeat, var(--bg);
+    font: 15px/1.75 "Hiragino Sans", "Yu Gothic", Meiryo, sans-serif; min-height: 100vh; }
+  a { color: #9aa6ff; }
+  header { position: sticky; top: 0; z-index: 5; background: rgba(11, 15, 31, .85); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+  .bar { max-width: 860px; margin: 0 auto; padding: 12px 16px; display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  .logo { margin-right: auto; font-family: "Segoe UI", "Arial Black", "Helvetica Neue", Arial, sans-serif; font-weight: 800; font-size: 19px; letter-spacing: .02em;
+    color: var(--ink); text-decoration: none; padding: 4px 12px; }
+  .logo span { font-weight: 300; }
+  nav { display: flex; gap: 4px; }
+  nav a { color: var(--sub); text-decoration: none; padding: 5px 12px; border-radius: 999px; font-weight: 700; font-size: 14px; }
+  nav a:hover { color: var(--ink); }
+  nav a.on { color: var(--ink); background: var(--panel2); box-shadow: inset 0 0 0 1px var(--line); }
+  .who { font-size: 13px; color: var(--sub); }
+  main { max-width: 860px; margin: 0 auto; padding: 22px 16px 80px; }
+  h1 { font-size: 22px; margin: 6px 0 16px; letter-spacing: .02em; }
+  h2 { font-size: 14px; margin: 18px 0 8px; }
+
+  button { font: inherit; font-weight: 700; cursor: pointer; border: 1px solid var(--accent); background: var(--accent);
+    color: var(--accent-ink); padding: 7px 18px; border-radius: 999px; transition: filter .15s, transform .05s; }
+  button:hover { filter: brightness(1.12); } button:active { transform: translateY(1px); }
+  button.ghost { background: transparent; color: #b4bdff; border-color: var(--line); }
+  header button { background: transparent; border-color: var(--line); color: var(--ink); padding: 3px 12px; font-size: 13px; }
+  button:focus-visible, a:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+  input, textarea { font: inherit; width: 100%; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px;
+    background: #0e1330; color: var(--ink); }
+  input::placeholder, textarea::placeholder { color: #66719f; }
+  input:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(111, 125, 255, .25); }
+  textarea { resize: vertical; min-height: 90px; }
+  label { display: block; font-size: 13px; color: var(--sub); } label input { margin-top: 4px; color: var(--ink); font-size: 15px; }
+  .box { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 18px; }
+  .box > * + * { margin-top: 10px; }
+  .row { display: flex; gap: 8px; }
+  .muted { color: var(--sub); font-size: 13px; }
+  .err { color: #ff8a8a; font-size: 14px; min-height: 1.2em; }
+
+  /* ピント合わせ風のコーナーブラケット（フォーカス／ホバーで出現） */
+  .logo, .threads li, .room, .box { position: relative; }
+  .logo::after, .threads li::after, .room::after, .box::after {
+    content: ""; position: absolute; inset: -4px; pointer-events: none; opacity: 0; transition: opacity .15s;
+    --c: var(--focus);
+    background:
+      linear-gradient(var(--c), var(--c)) 0 0 / 12px 2px, linear-gradient(var(--c), var(--c)) 0 0 / 2px 12px,
+      linear-gradient(var(--c), var(--c)) 100% 0 / 12px 2px, linear-gradient(var(--c), var(--c)) 100% 0 / 2px 12px,
+      linear-gradient(var(--c), var(--c)) 0 100% / 12px 2px, linear-gradient(var(--c), var(--c)) 0 100% / 2px 12px,
+      linear-gradient(var(--c), var(--c)) 100% 100% / 12px 2px, linear-gradient(var(--c), var(--c)) 100% 100% / 2px 12px;
+    background-repeat: no-repeat; }
+  .logo::after { opacity: 1; inset: 0; }
+  .threads li:hover::after, .room:hover::after, .box:focus-within::after { opacity: 1; }
+
+  /* スレッド一覧 */
+  .threads { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+  .threads li { padding: 13px 10px; border-bottom: 1px solid var(--line); display: flex; gap: 12px; align-items: baseline; }
+  .threads .t { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 700; font-size: 16px; color: var(--ink); text-decoration: none; }
+  .threads .t::before { content: ""; position: absolute; inset: 0; } /* 行全体をクリック可能に */
+  .threads .n { color: var(--focus); font-weight: 700; font-variant-numeric: tabular-nums; }
+
+  /* レス */
+  .post { padding: 14px 6px; border-bottom: 1px solid var(--line); }
+  .post .head { font-size: 13px; color: var(--sub); }
+  .post .no { font-family: "Segoe UI", "Arial Black", "Helvetica Neue", Arial, sans-serif; color: var(--focus); font-weight: 800; margin-right: 10px; }
+  .post .nm { color: var(--name); font-weight: 700; margin-right: 10px; }
+  .body { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; }
+
+  /* チャット */
+  .rooms { display: grid; gap: 10px; }
+  .room { display: flex; align-items: center; gap: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 14px 16px; text-decoration: none; color: var(--ink); }
+  .room b { display: block; font-size: 16px; } .room small { color: var(--sub); }
+  .badge { background: var(--focus); color: #1a1300; font-size: 12px; font-weight: 700; padding: 1px 10px; border-radius: 999px; vertical-align: middle; }
+  .log { background: #0e1330; border: 1px solid var(--line); border-radius: 10px; height: min(58vh, 540px); overflow-y: auto;
+    padding: 12px 14px; display: flex; flex-direction: column; }
+  .msg { width: fit-content; max-width: 80%; background: var(--panel2); padding: 6px 14px 8px; margin: 5px 0; border-radius: 14px 14px 14px 3px; }
+  .msg.mine { margin-left: auto; background: var(--mine); border-radius: 14px 14px 3px 14px; }
+  .msg .nm { color: var(--name); font-weight: 700; font-size: 12px; }
+  .msg.mine .nm { color: #cfd5ff; }
+  .msg time { color: var(--sub); font-size: 11px; margin-left: 8px; }
+  .msg.mine time { color: #b4bcff; }
+  .codebox { display: inline-flex; gap: 10px; align-items: center; background: var(--panel); border: 1px solid var(--focus);
+    border-radius: 8px; padding: 3px 4px 3px 14px; font-family: "Segoe UI", "Arial Black", "Helvetica Neue", Arial, sans-serif; font-weight: 800; letter-spacing: .14em; color: var(--focus); }
+  .codebox button { font-family: sans-serif; letter-spacing: 0; }
+
+  dialog { border: 1px solid var(--line); border-radius: 14px; padding: 20px; width: min(400px, 92vw); background: var(--panel); color: var(--ink); }
+  dialog::backdrop { background: rgba(3, 6, 18, .7); backdrop-filter: blur(3px); }
+  dialog form > * + * { margin-top: 12px; }
+  .tabs { display: flex; gap: 6px; }
+  .tabs button { flex: 1; }
+  .tabs button:not(.on) { background: transparent; color: #b4bdff; border-color: var(--line); }
+  .tag { display: inline-block; margin-left: 6px; padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: var(--focus); color: #1a1300; vertical-align: middle; line-height: 1.7; }
+  .tag[hidden] { display: none; }
+  .tag.admin { background: var(--accent); color: #fff; }
+  .tag.mod { background: transparent; color: var(--name); border: 1px solid var(--name); }
+  .tag.gray { background: var(--panel2); color: var(--sub); border: 1px solid var(--line); }
+  .tag.red { background: #c23b4e; color: #fff; }
+  .uid { color: var(--sub); font-size: 12px; margin-right: 6px; }
+  button.sm { padding: 3px 12px; font-size: 13px; }
+  button.danger { background: #c23b4e; border-color: #c23b4e; color: #fff; }
+  .box.warn { border-color: #c23b4e; color: #ffb3bd; }
+  .urow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px 4px; border-bottom: 1px solid var(--line); }
+  .urow .who2 { flex: 1; min-width: 160px; overflow-wrap: anywhere; }
+  .sync { background: #c23b4e; color: #fff; text-align: center; padding: 6px 12px; font-size: 14px; }
+  .toast { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); background: #c23b4e; color: #fff; padding: 10px 16px; border-radius: 8px; z-index: 20; max-width: 90vw; }
+  #cfmMsg { margin: 0; }
+  .threads li.pin { background: rgba(255, 191, 71, .07); }
+  details.box summary { cursor: pointer; font-weight: 700; }
+  .tools { margin: 0 0 12px; flex-wrap: wrap; }
+  .msg .mtools { float: right; display: flex; gap: 6px; margin-left: 10px; }
+  .post .reply { float: right; }
+  .post, .msg { scroll-margin-top: 80px; }
+  .anc { color: #9aa6ff; cursor: pointer; text-decoration: underline; }
+  .anc:hover, .anc:focus-visible { color: var(--focus); }
+  .refs { margin-top: 4px; font-size: 13px; color: var(--sub); }
+  .refs .anc { margin-right: 8px; }
+  .pop { position: fixed; z-index: 30; max-width: min(420px, 90vw); background: var(--panel2); border: 1px solid var(--focus); border-radius: 8px; padding: 8px 12px; font-size: 14px; pointer-events: none; box-shadow: 0 6px 24px rgba(0, 0, 0, .5); }
+  .pop .head { font-size: 13px; color: var(--sub); }
+  .quote { border-left: 3px solid var(--focus); background: rgba(0, 0, 0, .2); padding: 2px 8px; margin: 4px 0; font-size: 13px; color: var(--sub); cursor: pointer; border-radius: 0 6px 6px 0; overflow-wrap: anywhere; clear: both; }
+  .quote b { color: var(--name); }
+  .quote.gone { cursor: default; }
+  .replybar { display: flex; gap: 8px; align-items: center; margin-top: 8px; padding: 6px 10px; background: var(--panel2); border-left: 3px solid var(--focus); border-radius: 6px; font-size: 13px; }
+  .replybar[hidden], .pop[hidden] { display: none; }
+  @keyframes flash { from { box-shadow: 0 0 0 3px var(--focus); } to { box-shadow: 0 0 0 3px transparent; } }
+  .flash { animation: flash 1.6s ease-out; }
+  @media (prefers-reduced-motion: reduce) { .flash { animation: none; box-shadow: 0 0 0 3px var(--focus); } }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<header><div class="bar">
+  <a class="logo" href="#/" aria-label="focusCHAT トップへ"><span>focus</span>CHAT</a>
+  <nav><a id="navT" href="#/">スレッド</a><a id="navC" href="#/chat">オープンチャット</a><a id="navD" href="#/dm" hidden>DM</a><a id="navA" href="#/admin" hidden>管理</a><a id="navS" href="#/account" hidden>アカウント設定</a></nav>
+  <span id="userArea"></span>
+</div></header>
+<div id="sync" class="sync" role="status" hidden>サーバーに接続できていません。投稿が他の端末に届いていない可能性があります。通信状態を確認してください。</div>
+<main id="view"></main>
+
+<dialog id="authDlg">
+  <form method="dialog" id="authForm">
+    <div class="tabs">
+      <button type="button" id="tabLogin" class="on">ログイン</button>
+      <button type="button" id="tabReg">新規登録</button>
+    </div>
+    <div id="nameWrap" hidden><label>表示名<input id="aName" maxlength="20" autocomplete="nickname"></label></div>
+    <label>ユーザーID（半角英数字と _ ・3〜20文字）<input id="aMail" required pattern="[A-Za-z0-9_]{3,20}" maxlength="20" autocomplete="username" autocapitalize="none"></label>
+    <label>パスワード（6文字以上）<input id="aPass" type="password" minlength="6" required autocomplete="current-password"></label>
+    <div class="err" id="aErr" role="alert"></div>
+    <div class="row">
+      <button type="submit" id="aSubmit">ログイン</button>
+      <button type="button" class="ghost" id="aCancel">閉じる</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="cfmDlg">
+  <form method="dialog">
+    <p id="cfmMsg"></p>
+    <div class="row">
+      <button type="button" class="danger" id="cfmOk">実行する</button>
+      <button type="button" class="ghost" id="cfmNo">キャンセル</button>
+    </div>
+  </form>
+</dialog>
+<div id="toast" class="toast" role="alert" hidden></div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence, onAuthStateChanged, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, updateProfile, reauthenticateWithCredential, EmailAuthProvider, deleteUser }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { initializeFirestore, collection, doc, getDoc, getDocs, setDoc, deleteDoc, updateDoc, onSnapshot, query, orderBy, where, limit, serverTimestamp, increment, writeBatch, addDoc }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyDaOyT5NINaf5QnNTOxTSr-tpTXVdRtlPk",
+  authDomain: "focuschat-aaf0c.firebaseapp.com",
+  projectId: "focuschat-aaf0c",
+  storageBucket: "focuschat-aaf0c.firebasestorage.app",
+  messagingSenderId: "737065250855",
+  appId: "1:737065250855:web:eaa54b0ccaa12acd66de02",
+};
+
+const app = initializeApp(firebaseConfig);
+// ログイン情報をブラウザに保存する（保存できる場所を順に試す）。アプリを閉じても、ログインしたままになる
+const auth = initializeAuth(app, { persistence: [indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence] });
+
+// ログインの有効期間：最後にログインしてから30日
+const LOGIN_DAYS = 30;
+const loginExpired = (u) => {
+  const t = Date.parse(u?.metadata?.lastSignInTime || "");
+  return !!t && Date.now() - t > LOGIN_DAYS * 24 * 60 * 60 * 1000;
+};
+const checkExpiry = () => { if (auth.currentUser && loginExpired(auth.currentUser)) { signOut(auth); notify("ログインから30日たったため、ログアウトしました。もう一度ログインしてください。"); } };
+setInterval(checkExpiry, 60 * 60 * 1000);                                       // 開きっぱなしの場合は1時間ごとに確認
+document.addEventListener("visibilitychange", () => { if (!document.hidden) checkExpiry(); });
+// 埋め込み環境（Canvaなど）でも通信できるよう、必要なら自動でロングポーリングに切り替える
+const db = initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
+
+// ユーザーID「syuryo」と完全一致するアカウントがオーナー（本当の判定は firestore.rules 側でも行う）
+const OWNER_ID = "syuryo";
+const ID_DOMAIN = "focuschat.example.com";
+const OWNER_EMAIL = OWNER_ID + "@" + ID_DOMAIN;
+
+// 公式部屋：最初から存在する（Firestoreに作らなくても動く）
+const OFFICIAL = [
+  { code: "OFFICIAL-LOUNGE", name: "公式ラウンジ", desc: "だれでも自由に雑談できる部屋" },
+  { code: "OFFICIAL-HELP",   name: "公式 質問・相談", desc: "使い方やお悩みはこちら" },
+];
+
+/* ---------- 小さな道具 ---------- */
+const $ = (s) => document.querySelector(s);
+const view = $("#view");
+let user = null;
+let cleanup = () => {};
+let dmDocs = [], dmHook = null, routeTok = 0;   // DM一覧・一覧画面の再描画・画面切り替えの目印
+let stopMe = () => {};
+let me = { owner: false, admin: false, mod: false, banned: false };
+
+const canMod = () => me.owner || me.admin || me.mod;   // スレッドのロック・削除ができる
+const isStaff = () => me.owner || me.admin;                       // owner か admin
+const blocked = () => !me.owner && me.banned;    // 書き込み禁止状態
+const uidOf = () => user.email.split("@")[0];
+const myName = () => user?.displayName || "名無しさん";
+const snapOpt = { serverTimestamps: "estimate" };
+
+function h(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "class") e.className = v;
+    else e.setAttribute(k, v);
+  }
+  for (const c of kids.flat(Infinity)) if (c != null) e.append(c);
+  return e;
+}
+const fmt = (ts) => ts ? ts.toDate().toLocaleString("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+// 名前 + @ユーザーID（IDはルールで本人確認済み）。オーナーにはバッジ
+const nameTag = (uname, name) => [
+  h("span", { class: "nm" }, name || "名無しさん"),
+  uname ? (user && uname !== user.email.split("@")[0]
+    ? h("a", { class: "uid", href: "#/dm/" + uname, title: "この人にDMを送る" }, "@" + uname)
+    : h("span", { class: "uid" }, "@" + uname)) : null,
+  uname ? roleTag(uname) : null,
+];
+// 役割バッジ。管理者・モデレーターの一覧が変わったら、開いている画面のバッジもその場で更新する
+const staffRoles = new Map();   // ユーザーID → { label, cls, src }
+function setRoleTag(el) {
+  const id = el.dataset.rb, r = staffRoles.get(id);
+  if (id === OWNER_ID) { el.textContent = "オーナー"; el.className = "tag"; el.hidden = false; }
+  else if (r) { el.textContent = r.label; el.className = "tag " + r.cls; el.hidden = false; }
+  else el.hidden = true;
+}
+function roleTag(uname) {
+  const el = h("span", { class: "tag", "data-rb": uname, hidden: "" });
+  setRoleTag(el);
+  return el;
+}
+const applyBadges = () => document.querySelectorAll("[data-rb]").forEach(setRoleTag);
+const watchRole = (col, label, cls) => onSnapshot(collection(db, col), (snap) => {
+  for (const [k, v] of [...staffRoles]) if (v.src === col) staffRoles.delete(k);
+  snap.docs.forEach((d) => { const u = d.data().uname; if (u) staffRoles.set(u, { label, cls, src: col }); });
+  applyBadges();
+}, () => {});
+watchRole("roles", "管理者", "admin");
+watchRole("mods", "モデレーター", "mod");
+const banBanner = () => h("div", { class: "box warn" }, "現在、書き込み・スレッド作成・チャット送信ができません（BAN中）。");
+let syncTimer, toastTimer;
+// ページ内の確認ダイアログ（confirm()の代わり）
+function askConfirm(msg) {
+  return new Promise((resolve) => {
+    const d = $("#cfmDlg");
+    $("#cfmMsg").textContent = msg;
+    let result = false;
+    $("#cfmOk").onclick = () => { result = true; d.close(); };
+    $("#cfmNo").onclick = () => d.close();
+    d.onclose = () => resolve(result);
+    d.showModal();
+  });
+}
+// ページ内の通知（alert()の代わり）
+function notify(msg) {
+  const t = $("#toast");
+  t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 7000);
+}
+// サーバーに届いていない（キャッシュだけ）状態が4秒続いたら警告を出す
+function watchSync(snap) {
+  clearTimeout(syncTimer);
+  const el = $("#sync");
+  if (snap.metadata.fromCache) syncTimer = setTimeout(() => { el.hidden = false; }, 4000);
+  else el.hidden = true;
+}
+// 「>>番号」を、押せるアンカーに変換する（文字はテキストとして扱うので安全）
+function linkify(text, makeAnchor) {
+  const out = []; let last = 0;
+  for (const m of text.matchAll(/>>(\d{1,4})/g)) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(makeAnchor(+m[1]));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+// 該当の要素までスクロールして、一瞬ハイライトする
+function flash(el) {
+  if (!el) return;
+  el.scrollIntoView({ block: "center" });
+  el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash");
+}
+const excerpt = (t, n = 40) => (t.length > n ? t.slice(0, n) + "…" : t);
+// コレクション内を全部消す（400件ずつ）
+async function deleteAll(colRef) {
+  for (;;) {
+    const s = await getDocs(query(colRef, limit(400)));
+    if (s.empty) return;
+    const b = writeBatch(db);
+    s.docs.forEach((d) => b.delete(d.ref));
+    await b.commit();
+  }
+}
+
+/* ---------- 自分のプロフィール登録・権限の監視 ---------- */
+function setMe(patch) {
+  const before = JSON.stringify(me);
+  Object.assign(me, patch);
+  if (JSON.stringify(me) !== before) { renderHeader(); route(); }
+}
+async function registerProfile() {
+  const u = user;
+  if (!u) return;
+  try { await setDoc(doc(db, "users", u.uid), { uname: uidOf(), name: myName(), updatedAt: serverTimestamp() }, { merge: true }); }
+  catch (e) { console.warn("users:", e.code); }
+}
+
+/* ---------- 認証（ユーザー登録・ログイン） ---------- */
+const dlg = $("#authDlg");
+let mode = "login";
+function setMode(m) {
+  mode = m;
+  $("#tabLogin").classList.toggle("on", m === "login");
+  $("#tabReg").classList.toggle("on", m === "reg");
+  $("#nameWrap").hidden = m !== "reg";
+  $("#aSubmit").textContent = m === "login" ? "ログイン" : "登録する";
+  $("#aPass").autocomplete = m === "login" ? "current-password" : "new-password";
+  $("#aErr").textContent = "";
+}
+function openAuth(m = "login") { setMode(m); dlg.showModal(); }
+$("#tabLogin").onclick = () => setMode("login");
+$("#tabReg").onclick = () => setMode("reg");
+$("#aCancel").onclick = () => dlg.close();
+
+const AUTH_ERR = {
+  "auth/email-already-in-use": "このユーザーIDは既に使われています。",
+  "auth/invalid-email": "ユーザーIDの形式が正しくありません。",
+  "auth/weak-password": "パスワードは6文字以上にしてください。",
+  "auth/invalid-credential": "ユーザーIDかパスワードが違います。",
+  "auth/operation-not-allowed": "Firebaseコンソールで「メール/パスワード」ログインを有効にしてください。",
+};
+$("#authForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const loginId = $("#aMail").value.trim(), pass = $("#aPass").value;
+  if (!/^[A-Za-z0-9_]{3,20}$/.test(loginId)) { $("#aErr").textContent = "ユーザーIDは半角英数字と _ で3〜20文字にしてください。"; return; }
+  // Firebaseのメール＋パスワード認証を使うため、IDから内部用のメール形式を作る（実際にメールは送られません）
+  const mail = loginId.toLowerCase() + "@" + ID_DOMAIN;
+  try {
+    if (mode === "reg") {
+      const cred = await createUserWithEmailAndPassword(auth, mail, pass);
+      await updateProfile(cred.user, { displayName: $("#aName").value.trim() || "名無しさん" });
+      user = auth.currentUser; renderHeader(); registerProfile();
+    } else {
+      await signInWithEmailAndPassword(auth, mail, pass);
+    }
+    dlg.close();
+  } catch (err) {
+    $("#aErr").textContent = AUTH_ERR[err.code] || "エラー: " + err.code;
+  }
+});
+
+function renderHeader() {
+  $("#navA").hidden = !(user && isStaff());
+  $("#navS").hidden = !user;
+  updateDmNav();
+  const role = me.owner ? "オーナー" : me.admin ? "管理者" : me.mod ? "モデレーター" : null;
+  $("#userArea").replaceChildren(user
+    ? h("span", { class: "who" }, myName(), role ? h("span", { class: "tag" + (me.owner ? "" : me.admin ? " admin" : " mod") }, role) : null, " さん ", h("button", { onclick: () => signOut(auth) }, "ログアウト"))
+    : h("button", { onclick: () => openAuth("login") }, "ログイン / 登録"));
+}
+onAuthStateChanged(auth, (u) => {
+  if (u && loginExpired(u)) {   // 30日たっていたらログアウトする（signOut後にもう一度ここが呼ばれる）
+    signOut(auth);
+    notify("ログインから30日たったため、ログアウトしました。もう一度ログインしてください。");
+    return;
+  }
+  stopMe(); stopMe = () => {};
+  user = u; dmDocs = [];
+  me = { owner: !!u && u.email === OWNER_EMAIL, admin: false, mod: false, banned: false };
+  renderHeader(); route();
+  if (!u) return;
+  const a = onSnapshot(doc(db, "roles", u.uid), (d) => setMe({ admin: d.exists() }), () => {});
+  const b = onSnapshot(doc(db, "bans", u.uid), (d) => setMe({ banned: d.exists() }), () => {});
+  const c = onSnapshot(doc(db, "mods", u.uid), (d) => setMe({ mod: d.exists() }), () => {});
+  const d = onSnapshot(query(collection(db, "dms"), where("members", "array-contains", u.email.split("@")[0])), (snap) => {
+    dmDocs = snap.docs.map((x) => ({ id: x.id, ...x.data(snapOpt) })); updateDmNav(); dmHook?.();
+  }, () => {});
+  stopMe = () => { a(); b(); c(); d(); };
+  registerProfile();
+});
+
+/* ---------- ルーター ---------- */
+function route() {
+  cleanup(); cleanup = () => {}; routeTok++; dmHook = null;
+  clearTimeout(syncTimer); $("#sync").hidden = true;
+  const [p, arg] = location.hash.slice(2).split("/");
+  $("#navT").classList.toggle("on", p !== "chat" && p !== "admin" && p !== "account" && p !== "dm");
+  $("#navD").classList.toggle("on", p === "dm");
+  $("#navC").classList.toggle("on", p === "chat");
+  $("#navA").classList.toggle("on", p === "admin");
+  $("#navS").classList.toggle("on", p === "account");
+  if (p === "t" && arg) return threadPage(arg);
+  if (p === "chat" && arg) return roomPage(decodeURIComponent(arg).toUpperCase());
+  if (p === "chat") return chatTop();
+  if (p === "admin") return adminPage();
+  if (p === "account") return accountPage();
+  if (p === "dm" && arg) return dmPage(decodeURIComponent(arg).toLowerCase());
+  if (p === "dm") return dmInbox();
+  threadList();
+}
+addEventListener("hashchange", route);
+
+const loginPrompt = (what) => h("div", { class: "box" },
+  h("p", {}, what + "にはログインが必要です。"),
+  h("button", { onclick: () => openAuth("reg") }, "無料で登録する"), " ",
+  h("button", { class: "ghost", onclick: () => openAuth("login") }, "ログイン"));
+
+/* ---------- スレッド一覧 ---------- */
+function threadList() {
+  const list = h("ul", { class: "threads" });
+  const err = h("div", { class: "err", role: "alert" });
+  const title = h("input", { maxlength: "60", placeholder: "スレッドのタイトル", "aria-label": "スレッドのタイトル" });
+  const body = h("textarea", { maxlength: "1000", placeholder: "最初の書き込み（>>1）", "aria-label": "最初の書き込み" });
+
+  const form = !user ? loginPrompt("スレッドを立てる・書き込む") : blocked() ? banBanner()
+    : h("div", { class: "box" }, h("b", {}, "スレッドを立てる"), title, body,
+      h("button", {
+        onclick: async () => {
+          const t = title.value.trim(), b = body.value.trim();
+          if (!t || !b) { err.textContent = "タイトルと本文を入力してください。"; return; }
+          try {
+            const tRef = doc(collection(db, "threads"));
+            const batch = writeBatch(db);
+            batch.set(tRef, { title: t, authorId: user.uid, uname: uidOf(), authorName: myName(), createdAt: serverTimestamp(), lastPostAt: serverTimestamp(), postCount: 1, locked: false, pinned: false });
+            batch.set(doc(collection(tRef, "posts")), { body: b, authorId: user.uid, uname: uidOf(), authorName: myName(), createdAt: serverTimestamp() });
+            await batch.commit();
+            location.hash = "#/t/" + tRef.id;
+          } catch (e) { err.textContent = "投稿に失敗しました: " + e.code; }
+        }
+      }, "スレッドを立てる"), err);
+
+  const pinList = h("ul", { class: "threads" });
+  const pinWrap = h("div", { hidden: "" }, h("h2", {}, "固定されたスレッド"), pinList);
+  const listHead = h("h2", { hidden: "" }, "すべてのスレッド");
+  view.replaceChildren(h("h1", {}, "スレッド一覧"), form, pinWrap, listHead, list);
+
+  const li = (d, pinned) => {
+    const t = d.data(snapOpt);
+    return h("li", { class: pinned ? "pin" : "" },
+      h("a", { class: "t", href: "#/t/" + d.id }, t.title, pinned ? h("span", { class: "tag" }, "固定") : null, t.locked ? h("span", { class: "tag gray" }, "ロック中") : null),
+      h("span", { class: "n" }, t.postCount + "レス"), h("span", { class: "muted" }, fmt(t.lastPostAt)));
+  };
+  let mainDocs = [], pinnedDocs = [];
+  const last = (d) => d.data(snapOpt).lastPostAt?.toMillis?.() || 0;
+  const renderLists = () => {
+    const pinIds = new Set(pinnedDocs.map((d) => d.id));
+    const pins = pinnedDocs.slice().sort((a, b) => last(b) - last(a));
+    pinList.replaceChildren(...pins.map((d) => li(d, true)));
+    pinWrap.hidden = listHead.hidden = !pins.length;
+    const rest = mainDocs.filter((d) => !pinIds.has(d.id));
+    list.replaceChildren(...(rest.length ? rest.map((d) => li(d, false))
+      : [h("li", { class: "muted" }, pins.length ? "ほかのスレッドはありません。" : "まだスレッドがありません。最初の1つを立ててみましょう。")]));
+  };
+  const onErr = (e) => list.replaceChildren(h("li", { class: "err" }, "読み込みエラー: " + e.code + "（Firestoreのルールを確認）"));
+  const u1 = onSnapshot(query(collection(db, "threads"), orderBy("lastPostAt", "desc"), limit(50)), { includeMetadataChanges: true },
+    (snap) => { watchSync(snap); mainDocs = snap.docs; renderLists(); }, onErr);
+  const u2 = onSnapshot(query(collection(db, "threads"), where("pinned", "==", true)),
+    (snap) => { pinnedDocs = snap.docs; renderLists(); }, () => {});
+  cleanup = () => { u1(); u2(); };
+}
+
+/* ---------- スレッド（レス表示・書き込み・ロック・削除） ---------- */
+function threadPage(id) {
+  const tRef = doc(db, "threads", id);
+  const head = h("h1", {}, "読み込み中…");
+  const tools = h("div", { class: "row tools" });
+  const posts = h("div");
+  const formBox = h("div", { style: "margin-top:16px" });
+  const err = h("div", { class: "err", role: "alert" });
+  const body = h("textarea", { maxlength: "1000", placeholder: "書き込む内容", "aria-label": "書き込む内容" });
+  let locked = false, pinned = false, count = 0;
+
+  const post = async () => {
+    const b = body.value.trim();
+    if (!b) return;
+    try {
+      const batch = writeBatch(db);
+      batch.set(doc(collection(tRef, "posts")), { body: b, authorId: user.uid, uname: uidOf(), authorName: myName(), createdAt: serverTimestamp() });
+      batch.update(tRef, { lastPostAt: serverTimestamp(), postCount: increment(1) });
+      await batch.commit();
+      body.value = ""; err.textContent = "";
+    } catch (e) { err.textContent = "書き込みに失敗しました: " + e.code; }
+  };
+  const renderForm = () => {
+    if (!user) formBox.replaceChildren(loginPrompt("書き込み"));
+    else if (blocked()) formBox.replaceChildren(banBanner());
+    else if (locked && !isStaff()) formBox.replaceChildren(h("div", { class: "box warn" }, "このスレッドはロックされているため、書き込めません。"));
+    else formBox.replaceChildren(h("div", { class: "box" }, body, h("button", { onclick: post }, "書き込む"), err));
+  };
+  const delThread = async () => {
+    if (!(await askConfirm("このスレッドと全レスを削除します。元に戻せません。よろしいですか？"))) return;
+    try { await deleteAll(collection(tRef, "posts")); await deleteDoc(tRef); location.hash = "#/"; }
+    catch (e) { notify("削除に失敗しました: " + e.code); }
+  };
+  const renderTools = () => tools.replaceChildren(
+    canMod() ? h("button", { class: "ghost sm", onclick: () => updateDoc(tRef, { locked: !locked }).catch((e) => notify("失敗しました: " + e.code)) }, locked ? "ロック解除" : "ロックする") : null,
+    me.owner ? h("button", { class: "ghost sm", onclick: () => updateDoc(tRef, { pinned: !pinned }).catch((e) => notify("失敗しました: " + e.code)) }, pinned ? "固定を解除" : "一覧の上に固定する") : null,
+    canMod() ? h("button", { class: "danger sm", onclick: delThread }, "スレッドを削除") : null);
+
+  let postsData = [];
+  const pop = h("div", { class: "pop", hidden: "" });   // アンカーにカーソルを乗せると出るプレビュー
+  document.body.append(pop);
+  const anchor = (n) => {
+    const a = h("a", { class: "anc", role: "button", tabindex: "0" }, ">>" + n);
+    const go = () => { pop.hidden = true; flash(document.getElementById("p-" + n)); };
+    a.addEventListener("click", go);
+    a.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+    const show = () => {
+      const p = postsData[n - 1];
+      pop.replaceChildren(...(p
+        ? [h("div", { class: "head" }, h("span", { class: "no" }, String(n)), nameTag(p.uname, p.authorName)), h("div", { class: "body" }, excerpt(p.body, 200))]
+        : [h("span", { class: "muted" }, "そのレスはありません")]));
+      pop.hidden = false;
+      const r = a.getBoundingClientRect();
+      pop.style.top = (r.bottom + 6 + pop.offsetHeight > innerHeight ? Math.max(8, r.top - 6 - pop.offsetHeight) : r.bottom + 6) + "px";
+      pop.style.left = Math.max(8, Math.min(r.left, innerWidth - pop.offsetWidth - 8)) + "px";
+    };
+    a.addEventListener("mouseenter", show); a.addEventListener("focus", show);
+    a.addEventListener("mouseleave", () => { pop.hidden = true; }); a.addEventListener("blur", () => { pop.hidden = true; });
+    return a;
+  };
+  // 「返信」ボタン：入力欄に >>番号 を入れる
+  const replyTo = (n) => {
+    if (!user) { openAuth("login"); return; }
+    if (blocked()) { notify("現在、書き込みができません。"); return; }
+    if (locked && !isStaff()) { notify("このスレッドはロックされています。"); return; }
+    const cur = body.value;
+    body.value = (cur && !cur.endsWith("\n") ? cur + "\n" : cur) + ">>" + n + "\n";
+    body.focus(); body.scrollIntoView({ block: "center" });
+  };
+  const renderPosts = () => {
+    const refs = new Map();   // レス番号 → そのレスにアンカーしているレス番号
+    postsData.forEach((p, i) => {
+      const seen = new Set();
+      for (const m of p.body.matchAll(/>>(\d{1,4})/g)) {
+        const n = +m[1];
+        if (n >= 1 && n <= postsData.length && n !== i + 1 && !seen.has(n)) { seen.add(n); if (!refs.has(n)) refs.set(n, []); refs.get(n).push(i + 1); }
+      }
+    });
+    posts.replaceChildren(...postsData.map((p, i) => {
+      const no = i + 1, back = refs.get(no);
+      return h("div", { class: "post", id: "p-" + no },
+        h("div", { class: "head" }, h("span", { class: "no" }, String(no)), nameTag(p.uname, p.authorName), fmt(p.createdAt),
+          h("button", { class: "ghost sm reply", onclick: () => replyTo(no) }, "返信")),
+        h("div", { class: "body" }, linkify(p.body, anchor)),
+        back ? h("div", { class: "refs" }, "返信: ", back.map((n) => anchor(n))) : null);
+    }));
+  };
+
+  view.replaceChildren(h("a", { href: "#/" }, "← スレッド一覧"), head, tools, posts, formBox);
+  renderForm(); renderTools();
+
+  const u1 = onSnapshot(tRef, (d) => {
+    if (!d.exists()) { head.textContent = "スレッドが見つかりません"; return; }
+    const t = d.data(); locked = !!t.locked; pinned = !!t.pinned;
+    head.replaceChildren(t.title, pinned ? h("span", { class: "tag" }, "固定") : null, locked ? h("span", { class: "tag gray" }, "ロック中") : null);
+    renderTools(); renderForm();
+  }, (e) => { head.textContent = "読み込みエラー: " + e.code; });
+  const u2 = onSnapshot(query(collection(tRef, "posts"), orderBy("createdAt", "asc")), (snap) => {
+    const grew = snap.size > count; count = snap.size;
+    postsData = snap.docs.map((d) => d.data(snapOpt));
+    renderPosts();
+    if (grew && count > 1) posts.lastElementChild?.scrollIntoView({ block: "nearest" });
+  });
+  cleanup = () => { u1(); u2(); pop.remove(); };
+}
+
+/* ---------- オープンチャット：入口 ---------- */
+const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const newCode = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (n) => CODE_CHARS[n % CODE_CHARS.length]).join("");
+
+function chatTop() {
+  if (!user) { view.replaceChildren(h("h1", {}, "オープンチャット"), loginPrompt("チャット")); return; }
+  const err = h("div", { class: "err", role: "alert" });
+  const codeIn = h("input", { placeholder: "部屋コード（例: K7M2QX）", "aria-label": "部屋コード", maxlength: "20", style: "text-transform:uppercase" });
+  const nameIn = h("input", { placeholder: "部屋の名前（省略可）", "aria-label": "部屋の名前", maxlength: "30" });
+
+  const join = async () => {
+    const code = codeIn.value.trim().toUpperCase();
+    if (!code) return;
+    try {
+      if (!OFFICIAL.some((r) => r.code === code) && !(await getDoc(doc(db, "officialRooms", code))).exists() && !(await getDoc(doc(db, "rooms", code))).exists()) {
+        err.textContent = "その部屋コードの部屋は見つかりません。"; return;
+      }
+      location.hash = "#/chat/" + encodeURIComponent(code);
+    } catch (e) { err.textContent = "エラー: " + e.code; }
+  };
+  const create = async () => {
+    const code = newCode();
+    try {
+      await setDoc(doc(db, "rooms", code), { name: nameIn.value.trim() || "ルーム " + code, authorId: user.uid, uname: uidOf(), createdAt: serverTimestamp() });
+      location.hash = "#/chat/" + code;
+    } catch (e) { err.textContent = "作成に失敗しました: " + e.code; }
+  };
+
+  const roomItem = (r) => h("a", { class: "room", href: "#/chat/" + r.code },
+    h("div", { style: "flex:1" }, h("b", {}, r.name), h("small", {}, r.desc || "")), h("span", { class: "badge" }, "公式"));
+  const officialBox = h("div", { class: "rooms" }, OFFICIAL.map(roomItem));
+
+  view.replaceChildren(
+    h("h1", {}, "オープンチャット"),
+    h("h2", { class: "muted" }, "公式の部屋"),
+    officialBox,
+    h("div", { class: "box", style: "margin-top:16px" }, h("b", {}, "部屋コードで入る"),
+      h("div", { class: "row" }, codeIn, h("button", { onclick: join }, "入る"))),
+    blocked() ? banBanner() : h("div", { class: "box" }, h("b", {}, "新しい部屋をつくる"), nameIn,
+      h("button", { onclick: create }, "部屋をつくる"),
+      h("p", { class: "muted" }, "作成すると6文字の部屋コードが発行されます。友だちにコードを伝えると入れます。")),
+    err);
+
+  // 管理者・オーナーが追加した公式の部屋を、固定の公式部屋のあとに並べる
+  cleanup = onSnapshot(query(collection(db, "officialRooms"), orderBy("createdAt", "asc")), (snap) => {
+    officialBox.replaceChildren(...OFFICIAL.map(roomItem), ...snap.docs.map((d) => roomItem({ code: d.id, ...d.data(snapOpt) })));
+  }, () => {});
+}
+
+/* ---------- オープンチャット：部屋 ---------- */
+async function roomPage(code) {
+  if (!user) { view.replaceChildren(h("h1", {}, "オープンチャット"), loginPrompt("チャット")); return; }
+  const fixed = OFFICIAL.find((r) => r.code === code);
+  let name = fixed?.name, official = !!fixed;
+  if (!fixed) {
+    try {
+      const od = await getDoc(doc(db, "officialRooms", code));   // 管理者が追加した公式の部屋
+      if (od.exists()) { name = od.data().name; official = true; }
+      else {
+        const d = await getDoc(doc(db, "rooms", code));
+        if (!d.exists()) { view.replaceChildren(h("p", {}, "部屋が見つかりません。"), h("a", { href: "#/chat" }, "← 戻る")); return; }
+        name = d.data().name;
+      }
+    } catch (e) { view.replaceChildren(h("p", { class: "err" }, "エラー: " + e.code)); return; }
+  }
+  const log = h("div", { class: "log", "aria-live": "polite" });
+  const input = h("input", { maxlength: "500", placeholder: "メッセージを入力（Enterで送信）", "aria-label": "メッセージ" });
+  const copyBtn = h("button", { class: "ghost", onclick: async () => { await navigator.clipboard?.writeText(code); copyBtn.textContent = "コピーしました"; } }, "コピー");
+
+  // 返信先（「返信」を押したメッセージ）
+  let reply = null;
+  const replyBar = h("div", { class: "replybar", hidden: "" });
+  const showReply = () => {
+    if (!reply) { replyBar.hidden = true; return; }
+    replyBar.replaceChildren(
+      h("div", { style: "flex:1;min-width:0;overflow-wrap:anywhere" }, "返信先: ", h("b", {}, reply.name), "「" + excerpt(reply.text) + "」"),
+      h("button", { class: "ghost sm", onclick: () => { reply = null; showReply(); } }, "やめる"));
+    replyBar.hidden = false; input.focus();
+  };
+  const send = async () => {
+    const text = input.value.trim();
+    if (!text) return;
+    const rp = reply;
+    input.value = ""; reply = null; showReply();
+    try { await addDoc(collection(db, "rooms", code, "messages"), { text, uid: user.uid, uname: uidOf(), name: myName(), createdAt: serverTimestamp(), ...(rp ? { replyTo: rp.id } : {}) }); }
+    catch (e) { input.value = text; reply = rp; showReply(); notify("送信に失敗しました: " + e.code); }
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) send(); });
+
+  view.replaceChildren(
+    h("a", { href: "#/chat" }, "← 部屋の一覧"),
+    h("h1", {}, name, official ? " " : "", official ? h("span", { class: "badge" }, "公式") : null),
+    official ? null : h("p", {}, h("span", { class: "muted" }, "部屋コード: "), h("span", { class: "codebox" }, code, copyBtn)),
+    log, replyBar, blocked() ? banBanner() : h("div", { class: "row", style: "margin-top:8px" }, input, h("button", { onclick: send }, "送信")));
+
+  const q = query(collection(db, "rooms", code, "messages"), orderBy("createdAt", "desc"), limit(100));
+  cleanup = onSnapshot(q, (snap) => {
+    const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    const byId = new Map(snap.docs.map((d) => [d.id, d.data(snapOpt)]));
+    log.replaceChildren(...snap.docs.slice().reverse().map((d) => {
+      const m = d.data(snapOpt);
+      const t = m.replyTo ? byId.get(m.replyTo) : null;
+      const jump = () => flash(document.getElementById("m-" + m.replyTo));
+      const quote = !m.replyTo ? null : t
+        ? h("div", { class: "quote", role: "button", tabindex: "0", onclick: jump, onkeydown: (e) => { if (e.key === "Enter") jump(); } },
+            h("b", {}, t.name), "「" + excerpt(t.text, 50) + "」")
+        : h("div", { class: "quote gone" }, "（表示範囲外のメッセージへの返信）");
+      return h("div", { class: "msg" + (m.uid === user.uid ? " mine" : ""), id: "m-" + d.id },
+        nameTag(m.uname, m.name), h("time", {}, fmt(m.createdAt)),
+        h("span", { class: "mtools" },
+          blocked() ? null : h("button", { class: "ghost sm", onclick: () => { reply = { id: d.id, name: m.name, text: m.text }; showReply(); } }, "返信"),
+          isStaff() ? h("button", { class: "ghost sm", onclick: () => deleteDoc(d.ref).catch((e) => notify("削除に失敗しました: " + e.code)) }, "削除") : null),
+        quote,
+        h("div", { class: "body" }, m.text));
+    }));
+    if (nearBottom || snap.metadata.hasPendingWrites) log.scrollTop = log.scrollHeight;
+  }, (e) => log.replaceChildren(h("p", { class: "err" }, "読み込みエラー: " + e.code)));
+}
+
+/* ---------- アカウント設定（表示名の変更・アカウント削除） ---------- */
+function accountPage() {
+  if (!user) { view.replaceChildren(h("h1", {}, "アカウント設定"), loginPrompt("アカウント設定")); return; }
+
+  // 表示名の変更
+  const msg = h("div", { class: "muted", role: "status" });
+  const nameIn = h("input", { maxlength: "20", "aria-label": "表示名", value: user.displayName || "" });
+  const save = async () => {
+    const name = nameIn.value.trim();
+    if (!name) { msg.className = "err"; msg.textContent = "表示名を入力してください。"; return; }
+    try {
+      await updateProfile(auth.currentUser, { displayName: name });
+      await setDoc(doc(db, "users", user.uid), { uname: uidOf(), name, updatedAt: serverTimestamp() }, { merge: true });
+      user = auth.currentUser; renderHeader();
+      msg.className = "muted"; msg.textContent = "表示名を変更しました。";
+    } catch (e) { msg.className = "err"; msg.textContent = "変更に失敗しました: " + (e.code || e.message); }
+  };
+  nameIn.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) save(); });
+
+  // アカウント削除（折りたたみの中に置き、うっかり押せないようにする）
+  const err = h("div", { class: "err", role: "alert" });
+  const pw = h("input", { type: "password", autocomplete: "current-password", placeholder: "パスワードを入力", "aria-label": "パスワード" });
+  const del = async () => {
+    if (!pw.value) { err.textContent = "確認のため、パスワードを入力してください。"; return; }
+    if (!(await askConfirm("アカウントを削除します。元に戻せません。よろしいですか？"))) return;
+    try {
+      const u = auth.currentUser;
+      await reauthenticateWithCredential(u, EmailAuthProvider.credential(u.email, pw.value)); // 本人確認
+      await deleteDoc(doc(db, "users", u.uid));  // プロフィールを削除
+      await deleteUser(u);                       // ログイン情報を削除
+      location.hash = "#/";
+      notify("アカウントを削除しました。");
+    } catch (e) {
+      err.textContent = ["auth/invalid-credential", "auth/wrong-password"].includes(e.code) ? "パスワードが違います。"
+        : e.code === "auth/too-many-requests" ? "試行回数が多すぎます。しばらく待ってからやり直してください。"
+        : "削除に失敗しました: " + (e.code || e.message);
+    }
+  };
+
+  view.replaceChildren(
+    h("h1", {}, "アカウント設定"),
+    h("div", { class: "box" }, h("b", {}, "プロフィール"),
+      h("div", { class: "muted" }, "ユーザーID: @" + uidOf() + "（変更できません）"),
+      h("label", {}, "表示名", nameIn),
+      h("button", { onclick: save }, "保存"), msg,
+      h("p", { class: "muted" }, "変更した名前は、これからの書き込みに使われます。過去の書き込みの名前は変わりません。")),
+    h("details", { class: "box warn" }, h("summary", {}, "アカウントを削除する"),
+      me.owner
+        ? h("p", { class: "muted" }, "オーナーのアカウントは、同じIDを他の人に取られてオーナー権限を乗っ取られるのを防ぐため、削除できません。")
+        : [h("p", {}, "削除すると、ログインできなくなります。これまでの書き込み（スレッド・レス・チャット）は消えずに残ります。この操作は元に戻せません。"),
+           pw, h("button", { class: "danger", onclick: del }, "アカウントを削除する"), err]));
+}
+
+/* ---------- DM（ダイレクトメッセージ） ---------- */
+const dmPair = (a, b) => [a, b].sort().join(":");
+const ms = (t) => t?.toMillis?.() ?? 0;
+const dmUnread = (d) => !!d.lastBy && d.lastBy !== uidOf() && ms(d.lastAt) > ms(d.seen?.[uidOf()]);
+function updateDmNav() {
+  const n = $("#navD");
+  n.hidden = !user;
+  const c = user ? dmDocs.filter(dmUnread).length : 0;
+  n.textContent = c ? "DM (" + c + ")" : "DM";
+}
+// ユーザーIDから表示名を調べる（相手が存在するかの確認にも使う）
+const nameCache = new Map();
+async function lookupUser(uname) {
+  if (nameCache.has(uname)) return nameCache.get(uname);
+  const s = await getDocs(query(collection(db, "users"), where("uname", "==", uname), limit(1)));
+  const name = s.empty ? null : s.docs[0].data().name;
+  if (name) nameCache.set(uname, name);
+  return name;
+}
+
+function dmInbox() {
+  if (!user) { view.replaceChildren(h("h1", {}, "DM"), loginPrompt("DM")); return; }
+  const err = h("div", { class: "err", role: "alert" });
+  const idIn = h("input", { placeholder: "相手のユーザーID", maxlength: "21", "aria-label": "相手のユーザーID" });
+  const list = h("div", { class: "rooms" });
+  const start = async () => {
+    const id = idIn.value.trim().toLowerCase().replace(/^@/, "");
+    if (!/^[a-z0-9_]{3,20}$/.test(id)) { err.textContent = "ユーザーIDは半角英数字と _ で3〜20文字です。"; return; }
+    if (id === uidOf()) { err.textContent = "自分にはDMできません。"; return; }
+    try {
+      if (!(await lookupUser(id))) { err.textContent = "そのユーザーIDの人は見つかりません。"; return; }
+      location.hash = "#/dm/" + id;
+    } catch (e) { err.textContent = "エラー: " + e.code; }
+  };
+  idIn.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) start(); });
+  const render = () => {
+    const rows = dmDocs.slice().sort((a, b) => ms(b.lastAt) - ms(a.lastAt)).map((d) => {
+      const other = d.members.find((m) => m !== uidOf()) || "?";
+      const title = h("b", {}, (nameCache.get(other) ? nameCache.get(other) + " " : "") + "@" + other);
+      if (!nameCache.has(other)) lookupUser(other).then((n) => { if (n) title.textContent = n + " @" + other; }).catch(() => {});
+      return h("a", { class: "room", href: "#/dm/" + other },
+        h("div", { style: "flex:1;min-width:0;overflow-wrap:anywhere" }, title, h("small", {}, (d.lastBy === uidOf() ? "あなた: " : "") + d.lastText)),
+        dmUnread(d) ? h("span", { class: "tag" }, "未読") : null, h("span", { class: "muted" }, fmt(d.lastAt)));
+    });
+    list.replaceChildren(...(rows.length ? rows : [h("p", { class: "muted" }, "まだDMはありません。")]));
+  };
+  view.replaceChildren(h("h1", {}, "DM"),
+    h("div", { class: "box" }, h("b", {}, "ユーザーIDでDMを始める"), h("div", { class: "row" }, idIn, h("button", { onclick: start }, "開く")), err,
+      h("p", { class: "muted" }, "書き込みやチャットの「@ユーザーID」を押しても、DMを始められます。DMは、2人以外は読めません（管理者も読めません）。")),
+    list);
+  dmHook = render; render();
+}
+
+async function dmPage(other) {
+  if (!user) { view.replaceChildren(h("h1", {}, "DM"), loginPrompt("DM")); return; }
+  const tok = routeTok, meId = uidOf();
+  const back = h("a", { href: "#/dm" }, "← DM一覧");
+  if (other === meId) { view.replaceChildren(back, h("p", {}, "自分にはDMできません。")); return; }
+  let name;
+  try { name = await lookupUser(other); } catch (e) { view.replaceChildren(back, h("p", { class: "err" }, "エラー: " + e.code)); return; }
+  if (tok !== routeTok) return;   // 読み込み中に別の画面へ移動した
+  if (!name) { view.replaceChildren(back, h("p", {}, "そのユーザーは見つかりません。")); return; }
+
+  const dmRef = doc(db, "dms", dmPair(meId, other));
+  const log = h("div", { class: "log", "aria-live": "polite" });
+  const input = h("input", { maxlength: "500", placeholder: "メッセージを入力（Enterで送信）", "aria-label": "メッセージ" });
+  const send = async () => {
+    const text = input.value.trim();
+    if (!text) return;
+    input.value = "";
+    try {
+      const b = writeBatch(db);
+      b.set(doc(collection(dmRef, "messages")), { text, uname: meId, name: myName(), createdAt: serverTimestamp() });
+      b.set(dmRef, { members: [meId, other].sort(), lastText: excerpt(text, 60), lastAt: serverTimestamp(), lastBy: meId, seen: { [meId]: serverTimestamp() } }, { merge: true });
+      await b.commit();
+    } catch (e) { input.value = text; notify("送信に失敗しました: " + e.code); }
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) send(); });
+
+  view.replaceChildren(back, h("h1", {}, name + " ", h("span", { class: "uid" }, "@" + other), roleTag(other)),
+    log, blocked() ? banBanner() : h("div", { class: "row", style: "margin-top:8px" }, input, h("button", { onclick: send }, "送信")));
+
+  let marked = "";
+  cleanup = onSnapshot(query(collection(dmRef, "messages"), orderBy("createdAt", "desc"), limit(100)), (snap) => {
+    const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    log.replaceChildren(...(snap.empty ? [h("p", { class: "muted" }, "まだメッセージはありません。最初のメッセージを送ってみましょう。")] : []),
+      ...snap.docs.slice().reverse().map((d) => {
+        const m = d.data(snapOpt);
+        return h("div", { class: "msg" + (m.uname === meId ? " mine" : "") },
+          h("span", { class: "nm" }, m.name), h("time", {}, fmt(m.createdAt)),
+          m.uname === meId ? h("span", { class: "mtools" }, h("button", { class: "ghost sm", onclick: () => deleteDoc(d.ref).catch((e) => notify("削除に失敗しました: " + e.code)) }, "削除")) : null,
+          h("div", { class: "body" }, m.text));
+      }));
+    if (nearBottom || snap.metadata.hasPendingWrites) log.scrollTop = log.scrollHeight;
+    // 相手のメッセージを開いたら既読にする
+    const newest = snap.docs[0];
+    if (newest && !snap.metadata.fromCache && newest.data().uname !== meId && newest.id !== marked) {
+      marked = newest.id;
+      updateDoc(dmRef, { ["seen." + meId]: serverTimestamp() }).catch(() => {});
+    }
+  }, (e) => log.replaceChildren(h("p", { class: "err" }, "読み込みエラー: " + e.code)));
+}
+
+/* ---------- 管理パネル（owner / admin） ---------- */
+function adminPage() {
+  if (!user || !isStaff()) { view.replaceChildren(h("h1", {}, "管理パネル"), h("p", { class: "muted" }, "権限がありません。")); return; }
+  const err = h("div", { class: "err", role: "alert" });
+  const root = h("div");
+  view.replaceChildren(h("h1", {}, "管理パネル"), err, root);
+  const S = { users: [], bans: new Map(), roles: new Map(), mods: new Map(), rooms: [], official: [] };
+  const run = (fn) => async () => { try { await fn(); err.textContent = ""; } catch (e) { err.textContent = "失敗しました: " + (e.code || e.message); } };
+  const row = (left, ...acts) => h("div", { class: "urow" }, h("div", { class: "who2" }, left), acts);
+
+  // 公式の部屋を追加するフォーム（入力欄は作り直さない＝描画し直しても入力が消えない）
+  const offCode = h("input", { placeholder: "既存の部屋コード（空欄なら新しい部屋を作る）", "aria-label": "部屋コード", maxlength: "20", style: "text-transform:uppercase" });
+  const offName = h("input", { placeholder: "部屋の名前", "aria-label": "公式の部屋の名前", maxlength: "30" });
+  const offDesc = h("input", { placeholder: "ひとこと説明（省略可）", "aria-label": "説明", maxlength: "60" });
+  const addOfficial = run(async () => {
+    let code = offCode.value.trim().toUpperCase().replace(/\s/g, "");
+    let name = offName.value.trim();
+    if (code) {
+      if (!/^[A-Z0-9-]{3,20}$/.test(code)) throw { message: "部屋コードは半角英数字と - で3〜20文字にしてください。" };
+      if (OFFICIAL.some((r) => r.code === code) || S.official.some((r) => r.id === code)) throw { message: "その部屋は、すでに公式です。" };
+      const d = await getDoc(doc(db, "rooms", code));
+      if (!d.exists()) throw { message: "その部屋コードの部屋が見つかりません。" };
+      if (!name) name = d.data().name;
+    } else code = "OFFICIAL-" + newCode();
+    if (!name) throw { message: "部屋の名前を入力してください。" };
+    await setDoc(doc(db, "officialRooms", code), { name, desc: offDesc.value.trim(), by: uidOf(), createdAt: serverTimestamp() });
+    offCode.value = offName.value = offDesc.value = "";
+  });
+
+  function render() {
+    const parts = [h("h2", {}, "ユーザー（" + S.users.length + "人）")];
+    if (!S.users.length) parts.push(h("p", { class: "muted" }, "まだユーザーがいません。"));
+    S.users.forEach((u) => {
+      const isOwnerU = u.uname === OWNER_ID, isAdminU = S.roles.has(u.id), isModU = S.mods.has(u.id), banned = S.bans.has(u.id), self = u.id === user.uid;
+      const acts = [];
+      if (!isOwnerU && !self) {
+        {  // owner と admin はどちらもBANできる（オーナーと自分は対象外）
+          acts.push(h("button", { class: "sm" + (banned ? " ghost" : " danger"), onclick: run(async () => {
+            if (banned) { await deleteDoc(doc(db, "bans", u.id)); return; }
+            if (!(await askConfirm(u.name + "（@" + u.uname + "）をBANします。よろしいですか？"))) return;
+            await setDoc(doc(db, "bans", u.id), { uname: u.uname, name: u.name, by: uidOf(), at: serverTimestamp() });
+          }) }, banned ? "BAN解除" : "BAN"));
+        }
+        if (me.owner) {
+          // 管理者とモデレーターは、どちらか1つだけ（切り替えると、もう一方は外れる）
+          acts.push(h("button", { class: "sm ghost", onclick: run(async () => {
+            const b = writeBatch(db);
+            if (isAdminU) b.delete(doc(db, "roles", u.id));
+            else { b.set(doc(db, "roles", u.id), { uname: u.uname, at: serverTimestamp() }); b.delete(doc(db, "mods", u.id)); }
+            await b.commit();
+          }) }, isAdminU ? "adminを解除" : "adminにする"));
+          acts.push(h("button", { class: "sm ghost", onclick: run(async () => {
+            const b = writeBatch(db);
+            if (isModU) b.delete(doc(db, "mods", u.id));
+            else { b.set(doc(db, "mods", u.id), { uname: u.uname, at: serverTimestamp() }); b.delete(doc(db, "roles", u.id)); }
+            await b.commit();
+          }) }, isModU ? "モデレーターを解除" : "モデレーターにする"));
+        }
+      }
+      parts.push(row([nameTag(u.uname, u.name), banned ? h("span", { class: "tag red" }, "BAN中") : null], acts));
+    });
+
+    parts.push(h("h2", {}, "公式の部屋"));
+    OFFICIAL.forEach((r) => parts.push(row([h("span", { class: "nm" }, r.name), h("span", { class: "tag" }, "公式"), h("span", { class: "uid" }, "固定")], h("a", { href: "#/chat/" + r.code }, "開く"))));
+    S.official.forEach((r) => parts.push(row([h("span", { class: "nm" }, r.name), h("span", { class: "tag" }, "公式"), h("span", { class: "uid" }, "コード " + r.id + " ／ 追加 @" + (r.by || "?"))],
+      h("a", { href: "#/chat/" + r.id }, "開く"),
+      me.owner ? h("button", { class: "ghost sm", onclick: run(async () => {
+        if (!(await askConfirm("「" + r.name + "」を公式の部屋から外します。部屋とメッセージは残ります。よろしいですか？"))) return;
+        await deleteDoc(doc(db, "officialRooms", r.id));
+      }) }, "公式から外す") : null)));
+    if (me.owner) parts.push(h("div", { class: "box", style: "margin-top:10px" }, h("b", {}, "公式の部屋を追加する"), offCode, offName, offDesc,
+      h("button", { onclick: addOfficial }, "公式に追加する"),
+      h("p", { class: "muted" }, "部屋コードを入れると、その部屋が公式になります。空欄なら、新しい公式の部屋を作ります。")));
+
+    if (isStaff()) {
+      parts.push(h("h2", {}, "オープンチャット管理"));
+      OFFICIAL.forEach((r) => parts.push(row([h("span", { class: "nm" }, r.name), h("span", { class: "tag" }, "公式")],
+        h("a", { href: "#/chat/" + r.code }, "開く"),
+        h("button", { class: "danger sm", onclick: run(async () => {
+          if (!(await askConfirm(r.name + " のメッセージを全部削除します。よろしいですか？"))) return;
+          await deleteAll(collection(db, "rooms", r.code, "messages"));
+        }) }, "メッセージを全削除"))));
+      if (!S.rooms.length) parts.push(h("p", { class: "muted" }, "ユーザーが作った部屋はまだありません。"));
+      S.rooms.forEach((r) => parts.push(row([h("span", { class: "nm" }, r.name), h("span", { class: "uid" }, "コード " + r.id + " ／ 作成 @" + (r.uname || "?"))],
+        h("a", { href: "#/chat/" + r.id }, "開く"),
+        h("button", { class: "danger sm", onclick: run(async () => {
+          if (!(await askConfirm("部屋「" + r.name + "」とそのメッセージを全部削除します。よろしいですか？"))) return;
+          await deleteAll(collection(db, "rooms", r.id, "messages"));
+          await deleteDoc(doc(db, "rooms", r.id));
+        }) }, "部屋を削除"))));
+    }
+    root.replaceChildren(...parts.filter(Boolean));
+  }
+
+  const onErr = (e) => { err.textContent = "読み込みエラー: " + e.code; };
+  const subs = [
+    onSnapshot(query(collection(db, "users"), orderBy("updatedAt", "desc"), limit(200)), (s) => { S.users = s.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) })); render(); }, onErr),
+    onSnapshot(collection(db, "bans"), (s) => { S.bans = new Map(s.docs.map((d) => [d.id, d.data()])); render(); }, onErr),
+    onSnapshot(collection(db, "roles"), (s) => { S.roles = new Map(s.docs.map((d) => [d.id, d.data()])); render(); }, onErr),
+    onSnapshot(collection(db, "mods"), (s) => { S.mods = new Map(s.docs.map((d) => [d.id, d.data()])); render(); }, onErr),
+    onSnapshot(query(collection(db, "officialRooms"), orderBy("createdAt", "asc")), (s) => { S.official = s.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) })); render(); }, onErr),
+  ];
+  if (isStaff()) {
+    subs.push(onSnapshot(query(collection(db, "rooms"), orderBy("createdAt", "desc"), limit(100)), (s) => { S.rooms = s.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) })); render(); }, onErr));
+  }
+  cleanup = () => subs.forEach((f) => f());
+  render();
+}
+</script>
+</body>
+</html>
