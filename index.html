@@ -2482,6 +2482,28 @@ async function openPointDialog(u) {
   d.showModal();
 }
 
+// 財布を持っている全員のポイントを、まとめて変える（15人ずつ書き込む）
+async function bulkPoints(mode, n, onProgress) {
+  const s = await getDocs(collection(db, "wallets"));
+  const todo = [];
+  s.docs.forEach((d) => {
+    const bal = d.data().balance;
+    if (typeof bal !== "number") return;
+    let patch = null;
+    if (mode === "add") { const x = Math.min(n, PT_MAX - bal); if (x > 0) patch = { balance: increment(x) }; }
+    else if (mode === "sub") { const x = Math.min(n, bal); if (x > 0) patch = { balance: increment(-x) }; }   // 0未満にはならない
+    else if (bal !== n) patch = { balance: n };
+    if (patch) todo.push([d.ref, patch]);
+  });
+  for (let i = 0; i < todo.length; i += 15) {
+    const b = writeBatch(db);
+    todo.slice(i, i + 15).forEach(([ref, patch]) => b.update(ref, patch));
+    await b.commit();
+    onProgress?.(Math.min(i + 15, todo.length), todo.length);
+  }
+  return todo.length;
+}
+
 /* ---------- 管理パネル（owner / admin） ---------- */
 function adminPage() {
   if (!user || !isStaff()) { view.replaceChildren(h("h1", {}, "管理パネル"), h("p", { class: "muted" }, "権限がありません。")); return; }
@@ -2496,6 +2518,24 @@ function adminPage() {
   const offCode = h("input", { placeholder: "既存の部屋コード（空欄なら新しい部屋を作る）", "aria-label": "部屋コード", maxlength: "20", style: "text-transform:uppercase" });
   const offName = h("input", { placeholder: "部屋の名前", "aria-label": "公式の部屋の名前", maxlength: "30" });
   const offDesc = h("input", { placeholder: "ひとこと説明（省略可）", "aria-label": "説明", maxlength: "60" });
+  // 全員のポイントを、まとめて変える（オーナーだけ）
+  const bulkAmt = h("input", { type: "number", min: "0", step: "1", placeholder: "ポイント数", "aria-label": "全員へのポイント数" });
+  const bulkMsg = h("div", { class: "muted", role: "status" });
+  const bulkRun = (mode, what) => run(async () => {
+    const n = Number(bulkAmt.value);
+    if (!Number.isInteger(n) || n < 0 || n > PT_MAX) throw { message: "0〜" + fmtN(PT_MAX) + " の整数を入れてください。" };
+    if (!(await askConfirm("財布を持っている全員のポイントを、" + what(n) + "。よろしいですか？"))) return;
+    bulkMsg.textContent = "準備中…";
+    const done = await bulkPoints(mode, n, (i, total) => { bulkMsg.textContent = "処理中… " + i + " / " + total; });
+    bulkMsg.textContent = done + "人のポイントを変更しました。";
+  });
+  const bulkBox = h("div", { class: "box" }, h("b", {}, "全員のポイントを、まとめて変える（オーナー）"), bulkAmt,
+    h("div", { class: "row", style: "flex-wrap:wrap" },
+      h("button", { onclick: bulkRun("add", (n) => fmtN(n) + "pt ずつ増やします") }, "全員に加算"),
+      h("button", { class: "ghost", onclick: bulkRun("sub", (n) => fmtN(n) + "pt ずつ減らします（0未満にはなりません）") }, "全員から減算"),
+      h("button", { class: "ghost", onclick: bulkRun("set", (n) => fmtN(n) + "pt にそろえます") }, "全員をこの値にする")),
+    bulkMsg,
+    h("p", { class: "muted" }, "1人ずつ変えたいときは、ユーザー一覧の「ポイント」を使います。書き込みの回数は、人数ぶんかかります（無料プランは、1日2万回まで）。"));
   const addOfficial = run(async () => {
     let code = offCode.value.trim().toUpperCase().replace(/\s/g, "");
     let name = offName.value.trim();
@@ -2556,6 +2596,8 @@ function adminPage() {
     if (me.owner) parts.push(h("div", { class: "box", style: "margin-top:10px" }, h("b", {}, "公式の部屋を追加する"), offCode, offName, offDesc,
       h("button", { onclick: addOfficial }, "公式に追加する"),
       h("p", { class: "muted" }, "部屋コードを入れると、その部屋が公式になります。空欄なら、新しい公式の部屋を作ります。")));
+
+    if (me.owner) parts.push(bulkBox);
 
     if (isStaff()) {
       parts.push(h("h2", {}, "オープンチャット管理"));
