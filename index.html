@@ -1,0 +1,2596 @@
+<!doctype html>
+<!--
+=====================================================================
+ focusCHAT  ／  このファイル1つで動きます
+=====================================================================
+【Firestoreのルール】
+ Firebaseコンソール →「Database と Storage」→ Firestore Database →「ルール」タブ。
+ 最初から書いてある文字を全部消し、下の RULES_BEGIN と RULES_END の「間」だけを
+ コピーして貼り、「公開」を押してください。（この2行自体は貼りません）
+
+RULES_BEGIN
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===== 共通の判定 =====
+    // このアプリで作られたアカウント（ID@focuschat.example.com）だけをログイン済みとみなす
+    function signedIn() {
+      return request.auth != null
+        && request.auth.token.email.matches('[a-z0-9_]{3,20}@focuschat[.]example[.]com');
+    }
+    function myUname() { return request.auth.token.email.split('@')[0]; }
+
+    // オーナー = Firestore の config/owner に書いてある「UID」と一致するアカウント。
+    // 最初にユーザーID「syuryo」でログインしたアカウントのUIDが、自動で登録される（最初の1回だけ）。
+    // 登録後はUIDで固定されるので、IDを取られても、アカウントを消して作り直されても、なりすませない
+    function ownerUid() { return get(/databases/$(database)/documents/config/owner).data.uid; }
+    function isOwner() { return signedIn() && request.auth.uid == ownerUid(); }
+    function isAdmin() { return signedIn() && exists(/databases/$(database)/documents/roles/$(request.auth.uid)); }
+    function isStaff() { return isOwner() || isAdmin(); }
+    function isMod() { return signedIn() && exists(/databases/$(database)/documents/mods/$(request.auth.uid)); }
+    // スレッドのロック・削除ができる人（owner / admin / モデレーター）
+    function canModerate() { return isStaff() || isMod(); }
+
+    // DMの部屋ID「小さいID:大きいID」に、自分が含まれているか
+    function inPair(pair) {
+      return signedIn() && pair.split(':').size() == 2
+        && pair.split(':')[0] != pair.split(':')[1]
+        && myUname() in pair.split(':');
+    }
+
+    function isBanned() { return exists(/databases/$(database)/documents/bans/$(request.auth.uid)); }
+    // 書き込める人（オーナーはBANの対象外）
+    function canWrite() { return signedIn() && (isOwner() || !isBanned()); }
+    // 自分のIDを偽らない（なりすまし防止）
+    function mine() { return request.resource.data.authorId == request.auth.uid && request.resource.data.uname == myUname(); }
+
+    // [ポイント／マーケット用]
+    // 日本時間での「日付番号」（0時で切り替わる）
+    function dayOf(t) { return math.floor((t.toMillis() + 32400000) / 86400000); }
+    // この購入記録(purchases/tx)が、同じ書き込みの中で新しく作られる
+    function txNew(tx) {
+      return !exists(/databases/$(database)/documents/purchases/$(tx))
+        && existsAfter(/databases/$(database)/documents/purchases/$(tx));
+    }
+    // 購入の記録が正しいか：商品が売り切れになり、買い手の残高がちょうど価格ぶん減り、売り手の残高がちょうど価格ぶん増える
+    function purchaseOk(itemId) {
+      let p = request.resource.data;
+      let item = get(/databases/$(database)/documents/items/$(itemId)).data;
+      let itemAfter = getAfter(/databases/$(database)/documents/items/$(itemId)).data;
+      let bw = get(/databases/$(database)/documents/wallets/$(p.buyerId)).data;
+      let bwAfter = getAfter(/databases/$(database)/documents/wallets/$(p.buyerId)).data;
+      let sw = get(/databases/$(database)/documents/wallets/$(p.sellerId)).data;
+      let swAfter = getAfter(/databases/$(database)/documents/wallets/$(p.sellerId)).data;
+      return p.sellerId != request.auth.uid
+        && item.status == 'selling' && item.sellerId == p.sellerId && item.price == p.price
+        && itemAfter.status == 'sold' && itemAfter.buyerId == request.auth.uid
+        && bwAfter.balance == bw.balance - p.price && bwAfter.balance >= 0 && bwAfter.lastTx == itemId
+        && swAfter.balance == sw.balance + p.price && swAfter.lastTx == itemId;
+    }
+    // 支払う側の財布の更新
+    function payOk(uid) {
+      let tx = request.resource.data.lastTx;
+      let p = getAfter(/databases/$(database)/documents/purchases/$(tx)).data;
+      return txNew(tx) && p.buyerId == uid
+        && request.resource.data.balance == resource.data.balance - p.price
+        && request.resource.data.balance >= 0;
+    }
+    // 代金を受け取る側の財布の更新（買った人が書き込む）
+    function receiveOk(uid) {
+      let tx = request.resource.data.lastTx;
+      let p = getAfter(/databases/$(database)/documents/purchases/$(tx)).data;
+      return txNew(tx) && p.sellerId == uid && p.buyerId == request.auth.uid
+        && request.resource.data.balance == resource.data.balance + p.price;
+    }
+
+    // [勝ち負け・株価の計算式（ブラウザの画面と同じ式）]
+    function mix(x) { return (x * x + 12345) % 2147483647; }
+    function sd(sec, nano) { return (sec * 1000000 + math.floor((nano) / (1000))) % 2147483647; }
+    function rn(s, k, n) { return mix(mix(s + 7919 * (k + 1)) + 104729 * (k + 1)) % n; }
+
+    function payChohan(s, a, amt) { return ((rn(s, 0, 6) + rn(s, 1, 6)) % 2 == a) ? math.floor((amt * 19) / (10)) : 0; }
+
+    function rpsRes(d, amt) { return d == 1 ? math.floor((amt * 185) / (100)) : (d == 0 ? amt : 0); }
+    function payRps(s, a, amt) { return rpsRes((rn(s, 0, 3) - a + 3) % 3, amt); }
+
+    function slotRes(x, y, z, amt) { return (x == y && y == z) ? amt * 35 : ((x == y || y == z || x == z) ? math.floor((amt * 21) / (10)) : 0); }
+    function paySlot(s, amt) { return slotRes(rn(s, 0, 10), rn(s, 1, 10), rn(s, 2, 10), amt); }
+
+    function ecardRes(sp, a, b, amt) { return a == 0 ? (b == 0 ? (sp ? 0 : math.floor((amt * 118) / (100))) : (sp ? math.floor((amt * 118) / (100)) : 0)) : ((b == 0 && sp) ? math.floor((amt * 47) / (10)) : 0); }
+    function payEcard(s, a, b, amt) { return ecardRes(rn(s, 0, 5) == 0, a, b, amt); }
+
+    function hanaRes(p, d, amt) { return p > d ? math.floor((amt * 21) / (10)) : 0; }
+    function payHana(s, amt) { return hanaRes((rn(s, 0, 10) + rn(s, 1, 10) + 2) % 10, (rn(s, 2, 10) + rn(s, 3, 10) + 2) % 10, amt); }
+
+    function val(c) { return c > 10 ? 10 : c; }
+    function ace(c) { return c == 1 ? 1 : 0; }
+    function bjBest(h, a) { return (a > 0 && h + 10 <= 21) ? h + 10 : h; }
+    function bjTot(n, c0, c1, c2, c3) { return bjBest(val(c0) + val(c1) + (n > 2 ? val(c2) : 0) + (n > 3 ? val(c3) : 0), ace(c0) + ace(c1) + (n > 2 ? ace(c2) : 0) + (n > 3 ? ace(c3) : 0)); }
+    function bjEnc(lim, t2, t3, t4) { return (t2 == 21 ? 100 : 0) + (t2 >= lim ? t2 : (t3 >= lim ? t3 : t4)); }
+    function bjFinal(lim, c0, c1, c2, c3) { return bjEnc(lim, bjTot(2, c0, c1, c2, c3), bjTot(3, c0, c1, c2, c3), bjTot(4, c0, c1, c2, c3)); }
+    function bjRes(pe, de, amt) { return pe >= 100 ? (de >= 100 ? amt : math.floor((amt * 25) / (10))) : (de >= 100 ? 0 : (pe % 100 > 21 ? 0 : (de % 100 > 21 ? amt * 2 : (pe % 100 > de % 100 ? amt * 2 : (pe % 100 == de % 100 ? amt : 0))))); }
+    function payBj(s, lim, amt) { return bjRes(bjFinal(lim, rn(s, 0, 13) + 1, rn(s, 1, 13) + 1, rn(s, 2, 13) + 1, rn(s, 3, 13) + 1), bjFinal(17, rn(s, 4, 13) + 1, rn(s, 5, 13) + 1, rn(s, 6, 13) + 1, rn(s, 7, 13) + 1), amt); }
+
+    function payout(g, a, b, amt, s) { return g == 'chohan' ? payChohan(s, a, amt) : (g == 'rps' ? payRps(s, a, amt) : (g == 'slot' ? paySlot(s, amt) : (g == 'ecard' ? payEcard(s, a, b, amt) : (g == 'hana' ? payHana(s, amt) : (g == 'bj' ? payBj(s, a, amt) : 0))))); }
+
+    function mag(s) { return 100 + rn(s, 0, 101); }
+    function fac(s) { return rn(s, 1, 2) == 1 ? 10000 + mag(s) : 10000 - mag(s); }
+    function clampP(x) { return x < 100 ? 100 : (x > 100000000 ? 100000000 : x); }
+    function nextPrice(p, sec, nano) { return clampP(math.floor((p * fac(sd(sec, nano))) / (10000))); }
+
+    // [カジノ・株・VIP 用]
+    // 勝ち負けは、賭けた時刻（サーバーが決める）から、下の式だけで決まる。ブラウザが勝手に決めることはできない
+    function choiceOk(g, a, b) {
+      return (g == 'chohan' && (a == 0 || a == 1) && b == 0)
+        || (g == 'rps' && a >= 0 && a <= 2 && b == 0)
+        || (g == 'slot' && a == 0 && b == 0)
+        || (g == 'ecard' && (a == 0 || a == 1) && (b == 0 || b == 1))
+        || (g == 'hana' && a == 0 && b == 0)
+        || (g == 'bj' && a >= 12 && a <= 20 && b == 0);
+    }
+    // 賭けた側の財布の更新：掛け金ぶんだけ減る。賭けは3秒に1回まで
+    function betPlaced(uid) {
+      let id = request.resource.data.lastBet;
+      let b = getAfter(/databases/$(database)/documents/bets/$(id)).data;
+      return !exists(/databases/$(database)/documents/bets/$(id))
+        && b.uid == uid && b.settled == false
+        && request.resource.data.balance == resource.data.balance - b.amount
+        && request.resource.data.balance >= 0
+        && request.resource.data.lastBetAt == request.time
+        && (!('lastBetAt' in resource.data) || request.time >= resource.data.lastBetAt + duration.value(3, 's'));
+    }
+    // 精算：受け取れるのは、賭けた時刻から計算した払い戻しぴったり。1つの賭けは1回だけ
+    function betSettled(uid) {
+      let id = request.resource.data.lastSettle;
+      let before = get(/databases/$(database)/documents/bets/$(id)).data;
+      let after = getAfter(/databases/$(database)/documents/bets/$(id)).data;
+      let pay = payout(before.game, before.a, before.b, before.amount, sd(before.at.seconds(), before.at.nanos()));
+      return before.uid == uid && before.settled == false && after.settled == true
+        && request.resource.data.balance == resource.data.balance + pay
+        && request.resource.data.get('wins', 0) == resource.data.get('wins', 0) + (pay > before.amount ? 1 : 0);
+    }
+    // 株：銘柄ごとの最初の価格（小数2桁ぶん×100）
+    function p0(sym) {
+      return sym == 'FOCS' ? 100000 : (sym == 'NEKO' ? 50000 : (sym == 'KOME' ? 30000 : (sym == 'GAME' ? 80000 : (sym == 'SORA' ? 200000 : 0))));
+    }
+    // 売買の記録：価格は今の価格ぴったり。更新中は取引できない。買いは1%上乗せ、売りは1%引き。倒産した銘柄は買えない
+    function tradeOk(sym, side, qty, price, total) {
+      let m = get(/databases/$(database)/documents/market/$(sym)).data;
+      return m.pendingAt == null && price == m.p && (side == 'sell' || price >= 150)
+        && total == (side == 'buy' ? math.floor((price * qty * 101 + 9999) / 10000) : math.floor((price * qty * 99) / 10000));
+    }
+    // 売買：財布側の確認（ポイントと株数が、同時にぴったり動く）
+    function tradeWalletOk(uid) {
+      let id = request.resource.data.lastTrade;
+      let t = getAfter(/databases/$(database)/documents/trades/$(id)).data;
+      return !exists(/databases/$(database)/documents/trades/$(id)) && t.uid == uid
+        && request.resource.data.balance == resource.data.balance + (t.side == 'buy' ? 0 - t.total : t.total)
+        && request.resource.data.balance >= 0
+        && getAfter(/databases/$(database)/documents/positions/$(uid + '_' + t.sym)).data.qty
+            == get(/databases/$(database)/documents/positions/$(uid + '_' + t.sym)).data.qty + (t.side == 'buy' ? t.qty : 0 - t.qty)
+        && getAfter(/databases/$(database)/documents/positions/$(uid + '_' + t.sym)).data.qty >= 0
+        && getAfter(/databases/$(database)/documents/positions/$(uid + '_' + t.sym)).data.lastTrade == id;
+    }
+    // 売買：持ち株側の確認
+    function posTradeOk(pid) {
+      let id = request.resource.data.lastTrade;
+      let t = getAfter(/databases/$(database)/documents/trades/$(id)).data;
+      let w = getAfter(/databases/$(database)/documents/wallets/$(request.auth.uid)).data;
+      let w0 = get(/databases/$(database)/documents/wallets/$(request.auth.uid)).data;
+      return !exists(/databases/$(database)/documents/trades/$(id))
+        && t.uid == request.auth.uid && pid == t.uid + '_' + t.sym
+        && request.resource.data.qty == resource.data.qty + (t.side == 'buy' ? t.qty : 0 - t.qty)
+        && request.resource.data.qty >= 0
+        && w.lastTrade == id
+        && w.balance == w0.balance + (t.side == 'buy' ? 0 - t.total : t.total);
+    }
+
+    // ===== 設定（オーナーのUID）=====
+    match /config/{docId} {
+      allow read: if true;
+      // 最初の1回だけ、ユーザーIDが「syuryo」のアカウントが、自分のUIDをオーナーとして登録できる
+      allow create: if docId == 'owner' && signedIn()
+        && request.auth.token.email == 'syuryo@focuschat.example.com'
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.uname == 'syuryo'
+        && request.resource.data.keys().hasOnly(['uid', 'uname']);
+      allow update, delete: if false;   // 登録後は、アプリから変更・削除できない（Firebaseコンソールからだけ変更できる）
+    }
+
+    // ===== ユーザー情報（表示名・ID）=====
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.uname == myUname()
+        && request.resource.data.name is string && request.resource.data.name.size() <= 20
+        && request.resource.data.keys().hasOnly(['uname', 'name', 'updatedAt']);
+      allow delete: if signedIn() && request.auth.uid == uid;   // 自分のプロフィールだけ削除できる
+    }
+
+    // ===== 権限(admin) =====
+    match /roles/{uid} {
+      allow read: if true;   // バッジ表示のため誰でも読める（中身はIDと日時だけ）
+      allow create, update, delete: if isOwner();   // adminの任命・解任はオーナーだけ
+    }
+
+    // ===== モデレーター（スレッドのロック・削除だけできる）=====
+    match /mods/{uid} {
+      allow read: if true;   // バッジ表示のため誰でも読める（中身はIDと日時だけ）
+      allow create, update, delete: if isOwner();   // 任命・解任はオーナーだけ
+    }
+
+    // ===== BAN =====
+    match /bans/{uid} {
+      allow get: if isStaff() || (signedIn() && request.auth.uid == uid);
+      allow list: if isStaff();
+      allow create: if request.resource.data.keys().hasOnly(['uname', 'name', 'by', 'at'])
+        && ((isOwner() && uid != request.auth.uid)
+          || (isAdmin() && uid != request.auth.uid && uid != ownerUid()
+              && !exists(/databases/$(database)/documents/roles/$(uid))));   // adminは、オーナー・他のadmin・自分をBANできない
+      allow delete: if isStaff();
+    }
+
+    // ===== 掲示板スレッド =====
+    match /threads/{threadId} {
+      allow read: if true;
+      allow create: if canWrite() && mine()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 60
+        && request.resource.data.get('locked', false) == false
+        && request.resource.data.get('pinned', false) == false;
+      allow update: if
+        // 書き込みによる更新（レス数+1・最終時刻）。ロック中はstaff以外不可
+        (canWrite()
+          && (isStaff() || !resource.data.get('locked', false))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastPostAt', 'postCount'])
+          && request.resource.data.postCount == resource.data.postCount + 1)
+        // ロック／解除は owner・admin・モデレーター
+        || (canModerate()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['locked'])
+          && request.resource.data.locked is bool)
+        // 固定／解除はオーナーだけ
+        || (isOwner()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pinned'])
+          && request.resource.data.pinned is bool);
+      allow delete: if canModerate();
+
+      match /posts/{postId} {
+        allow read: if true;
+        allow create: if canWrite() && mine()
+          && request.resource.data.body is string
+          && request.resource.data.body.size() > 0
+          && request.resource.data.body.size() <= 200
+          && (isStaff() || !getAfter(/databases/$(database)/documents/threads/$(threadId)).data.get('locked', false))
+          // 画像つきの書き込み：画像のIDは書き込みのIDと同じで、同じ書き込みの中で画像も保存される
+          && (!('img' in request.resource.data)
+              || (request.resource.data.img == postId && existsAfter(/databases/$(database)/documents/images/$(postId))));
+        allow delete: if canModerate();
+      }
+    }
+
+    // ===== フレンド（申請 → 承認）=====
+    match /friends/{pair} {
+      allow get: if inPair(pair);
+      allow list: if signedIn() && myUname() in resource.data.members;
+      allow create: if inPair(pair) && canWrite()
+        && request.resource.data.keys().hasOnly(['members', 'requester', 'status', 'at'])
+        && request.resource.data.members.size() == 2
+        && request.resource.data.members.hasAll(pair.split(':'))
+        && request.resource.data.requester == myUname()
+        && request.resource.data.status == 'pending';
+      // 承認できるのは、申請を受けた側だけ
+      allow update: if inPair(pair)
+        && resource.data.status == 'pending'
+        && resource.data.requester != myUname()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status == 'accepted';
+      allow delete: if inPair(pair);   // 解除・拒否・申請の取り消し
+    }
+
+    // ===== DM（当事者の2人だけが読み書きできる。管理者も読めない）=====
+    match /dms/{pair} {
+      allow get: if inPair(pair);
+      allow list: if signedIn() && myUname() in resource.data.members;   // 自分が当事者のDMだけ一覧できる
+      allow create: if inPair(pair) && canWrite()
+        && request.resource.data.keys().hasOnly(['members', 'lastText', 'lastAt', 'lastBy', 'seen'])
+        && request.resource.data.members.size() == 2
+        && request.resource.data.members.hasAll(pair.split(':'))
+        && request.resource.data.lastBy == myUname()
+        && request.resource.data.lastText is string && request.resource.data.lastText.size() <= 60;
+      allow update: if inPair(pair)
+        && request.resource.data.members == resource.data.members
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastText', 'lastAt', 'lastBy', 'seen'])
+        && request.resource.data.get('seen', {}).diff(resource.data.get('seen', {})).affectedKeys().hasOnly([myUname()])
+        && request.resource.data.lastText.size() <= 60
+        && (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seen'])      // 既読の更新
+            || (canWrite() && request.resource.data.lastBy == myUname()));                    // 送信
+      match /messages/{msgId} {
+        allow read: if inPair(pair);
+        allow create: if inPair(pair) && canWrite()
+          && request.resource.data.uname == myUname()
+          && request.resource.data.keys().hasOnly(['text', 'uname', 'name', 'createdAt'])
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 200;
+        allow delete: if inPair(pair) && resource.data.uname == myUname();   // 自分のメッセージだけ消せる
+      }
+    }
+
+    // ===== ポイントの財布（ログイン中なら誰でも読める。ランキングのため）=====
+    // ポイントが増えるのは、次のときだけ：①はじめて財布を作る+50 ②1日1回のログインボーナス+10
+    // ③商品が売れた代金 ④カジノの払い戻し ⑤株を売った代金 ⑥オーナーが変更したとき
+    match /wallets/{uid} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['balance', 'lastClaimAt', 'uname', 'name'])
+        && request.resource.data.balance == 50
+        && request.resource.data.lastClaimAt == request.time
+        && request.resource.data.uname == myUname()
+        && request.resource.data.name is string && request.resource.data.name.size() <= 20;
+      allow update:
+        // ログインボーナス（日本時間で1日1回）
+        if (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'lastClaimAt'])
+            && request.resource.data.balance == resource.data.balance + 10
+            && request.resource.data.lastClaimAt == request.time
+            && dayOf(request.time) > dayOf(resource.data.lastClaimAt)
+            && canWrite())
+        // 購入：支払う側
+        || (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'lastTx'])
+            && payOk(uid))
+        // 購入：代金を受け取る側（買った人が、同じ書き込みの中で更新する）
+        || (signedIn() && request.auth.uid != uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'lastTx'])
+            && receiveOk(uid))
+        // カジノ：賭ける
+        || (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'lastBet', 'lastBetAt'])
+            && betPlaced(uid))
+        // カジノ：精算する
+        || (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'lastSettle', 'wins'])
+            && betSettled(uid))
+        // 株：売り買い
+        || (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'lastTrade'])
+            && tradeWalletOk(uid))
+        // 表示名・ID（ランキングに出す名前）
+        || (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uname', 'name'])
+            && request.resource.data.uname == myUname()
+            && request.resource.data.name is string && request.resource.data.name.size() <= 20)
+        // オーナー：誰のポイントでも、自由に変えられる（0以上、999,999,999,999,999まで）
+        || (isOwner()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance'])
+            && request.resource.data.balance is int
+            && request.resource.data.balance >= 0 && request.resource.data.balance <= 999999999999999);
+    }
+
+    // ===== 購入の記録（商品ごとに1回だけ作れる）=====
+    match /purchases/{itemId} {
+      allow get: if signedIn() && (resource.data.buyerId == request.auth.uid || resource.data.sellerId == request.auth.uid || isStaff());
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['buyerId', 'sellerId', 'price', 'at'])
+        && request.resource.data.buyerId == request.auth.uid
+        && purchaseOk(itemId);
+    }
+
+    // ===== マーケットの商品（URLは入っていない。URLは itemSecrets に別に保存）=====
+    match /items/{itemId} {
+      allow read: if signedIn();
+      allow create: if canWrite()
+        && exists(/databases/$(database)/documents/wallets/$(request.auth.uid))
+        && request.resource.data.keys().hasOnly(['sellerId', 'sellerUname', 'sellerName', 'title', 'desc', 'price', 'status', 'createdAt'])
+        && request.resource.data.sellerId == request.auth.uid
+        && request.resource.data.sellerUname == myUname()
+        && request.resource.data.sellerName is string && request.resource.data.sellerName.size() <= 20
+        && request.resource.data.status == 'selling'
+        && request.resource.data.price is int && request.resource.data.price >= 1 && request.resource.data.price <= 999999999999
+        && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 40
+        && request.resource.data.desc is string && request.resource.data.desc.size() <= 200
+        && request.resource.data.createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/itemSecrets/$(itemId))
+        && getAfter(/databases/$(database)/documents/itemSecrets/$(itemId)).data.sellerId == request.auth.uid;
+      // 売れた状態にできるのは、同じ書き込みの中で購入の記録が作られるときだけ
+      allow update: if canWrite()
+        && request.auth.uid != resource.data.sellerId
+        && resource.data.status == 'selling'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'buyerId', 'buyerUname', 'soldAt'])
+        && request.resource.data.status == 'sold'
+        && request.resource.data.buyerId == request.auth.uid
+        && request.resource.data.buyerUname == myUname()
+        && request.resource.data.soldAt == request.time
+        && txNew(itemId);
+      // 取り下げられるのは、売れる前の出品者だけ。管理者は、いつでも削除できる
+      allow delete: if signedIn() && ((request.auth.uid == resource.data.sellerId && resource.data.status == 'selling') || isStaff());
+    }
+
+    // ===== 売るURL（出品者・購入者・管理者だけが読める）=====
+    match /itemSecrets/{itemId} {
+      allow get: if signedIn() && (resource.data.sellerId == request.auth.uid || isStaff()
+        || get(/databases/$(database)/documents/items/$(itemId)).data.get('buyerId', '') == request.auth.uid);
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['sellerId', 'url'])
+        && request.resource.data.sellerId == request.auth.uid
+        && request.resource.data.url is string && request.resource.data.url.size() <= 300
+        && request.resource.data.url.matches('https://[^ ]+')
+        && existsAfter(/databases/$(database)/documents/items/$(itemId))
+        && getAfter(/databases/$(database)/documents/items/$(itemId)).data.sellerId == request.auth.uid;
+      allow delete: if signedIn() && ((resource.data.sellerId == request.auth.uid
+          && get(/databases/$(database)/documents/items/$(itemId)).data.status == 'selling') || isStaff());
+    }
+
+    // ===== カジノの賭け（勝ち負けは、賭けた時刻から決まる）=====
+    match /bets/{betId} {
+      allow get: if signedIn() && resource.data.uid == request.auth.uid;
+      allow list: if signedIn() && resource.data.uid == request.auth.uid;
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['uid', 'game', 'a', 'b', 'amount', 'at', 'settled'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.settled == false
+        && request.resource.data.at == request.time
+        && request.resource.data.amount is int && request.resource.data.amount >= 1 && request.resource.data.amount <= 100000
+        && request.resource.data.a is int && request.resource.data.b is int
+        && choiceOk(request.resource.data.game, request.resource.data.a, request.resource.data.b)
+        && getAfter(/databases/$(database)/documents/wallets/$(request.auth.uid)).data.lastBet == betId
+        && getAfter(/databases/$(database)/documents/wallets/$(request.auth.uid)).data.balance
+            == get(/databases/$(database)/documents/wallets/$(request.auth.uid)).data.balance - request.resource.data.amount;
+      allow update: if signedIn() && resource.data.uid == request.auth.uid && resource.data.settled == false
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['settled'])
+        && request.resource.data.settled == true;
+    }
+
+    // ===== 株の価格（5分ごとに、1〜2%動く。新しい価格は、決まった式で計算した値だけ）=====
+    match /market/{sym} {
+      allow read: if signedIn();
+      allow create: if canWrite() && p0(sym) > 0
+        && request.resource.data.keys().hasOnly(['p', 'n', 'lastAt', 'pendingAt', 'hist'])
+        && request.resource.data.p == p0(sym) && request.resource.data.n == 0
+        && request.resource.data.lastAt == request.time && request.resource.data.pendingAt == null
+        && request.resource.data.hist.size() == 24
+        && request.resource.data.hist[0] == p0(sym) && request.resource.data.hist[23] == p0(sym);
+      allow update: if canWrite()
+        && (
+          // ① 更新の開始：前の更新から5分たっていたら、誰でも始められる（開始した時刻が、値動きを決める）
+          (resource.data.pendingAt == null
+            && request.time >= resource.data.lastAt + duration.value(5, 'm')
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pendingAt'])
+            && request.resource.data.pendingAt == request.time)
+          // ② 更新の完了：新しい価格は、開始した時刻から決まった式で計算した値だけ
+          || (resource.data.pendingAt != null
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['p', 'n', 'lastAt', 'pendingAt', 'hist'])
+            && request.resource.data.p == nextPrice(resource.data.p, resource.data.pendingAt.seconds(), resource.data.pendingAt.nanos())
+            && request.resource.data.n == resource.data.n + 1
+            && request.resource.data.lastAt == resource.data.pendingAt
+            && request.resource.data.pendingAt == null
+            && request.resource.data.hist == [resource.data.p].concat(resource.data.hist[0:23]))
+        );
+    }
+
+    // ===== 株の売買の記録（本人だけが読める）=====
+    match /trades/{tid} {
+      allow get: if signedIn() && resource.data.uid == request.auth.uid;
+      allow list: if signedIn() && resource.data.uid == request.auth.uid;
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['uid', 'sym', 'side', 'qty', 'price', 'total', 'at'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.qty is int && request.resource.data.qty >= 1 && request.resource.data.qty <= 100000
+        && (request.resource.data.side == 'buy' || request.resource.data.side == 'sell')
+        && request.resource.data.at == request.time
+        && tradeOk(request.resource.data.sym, request.resource.data.side, request.resource.data.qty,
+                   request.resource.data.price, request.resource.data.total);
+    }
+
+    // ===== 持ち株（本人だけが読める。株数が変わるのは、売買の記録と一緒のときだけ）=====
+    match /positions/{pid} {
+      allow get: if signedIn() && resource.data.uid == request.auth.uid;
+      allow list: if signedIn() && resource.data.uid == request.auth.uid;
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['uid', 'sym', 'qty'])
+        && request.resource.data.uid == request.auth.uid
+        && p0(request.resource.data.sym) > 0
+        && pid == request.auth.uid + '_' + request.resource.data.sym
+        && request.resource.data.qty == 0;
+      allow update: if signedIn() && resource.data.uid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['qty', 'lastTrade'])
+        && posTradeOk(pid);
+    }
+
+    // ===== VIP（残高が1,000,000ポイントに達したら、無料で加入できる）=====
+    match /vips/{uid} {
+      allow read: if true;   // バッジ表示のため、誰でも読める
+      allow create: if signedIn() && request.auth.uid == uid && canWrite()
+        && request.resource.data.keys().hasOnly(['uname', 'show', 'at'])
+        && request.resource.data.uname == myUname()
+        && request.resource.data.show is bool
+        && request.resource.data.at == request.time
+        && get(/databases/$(database)/documents/wallets/$(uid)).data.balance >= 1000000;
+      // バッジの表示・非表示は、本人がいつでも切り替えられる
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['show'])
+        && request.resource.data.show is bool;
+    }
+
+    // ===== 投稿の画像（小さく圧縮したJPEG。書き込み・メッセージと同時にしか作れない）=====
+    match /images/{imgId} {
+      allow get: if true;   // 一覧はできない。IDを知っている画像だけ読める
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['ownerId', 'kind', 'parent', 'data', 'at'])
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.data is string && request.resource.data.data.size() <= 400000
+        && request.resource.data.data.matches('data:image/jpeg;base64,.*')
+        && request.resource.data.at == request.time
+        && ((request.resource.data.kind == 'post'
+              && existsAfter(/databases/$(database)/documents/threads/$(request.resource.data.parent)/posts/$(imgId)))
+            || (request.resource.data.kind == 'msg'
+              && existsAfter(/databases/$(database)/documents/rooms/$(request.resource.data.parent)/messages/$(imgId))));
+      allow delete: if signedIn() && (resource.data.ownerId == request.auth.uid || canModerate());
+    }
+
+    // ===== アイコン（128px以下の小さなJPEG。本人だけが設定できる）=====
+    match /icons/{uid} {
+      allow get: if true;
+      allow create, update: if signedIn() && request.auth.uid == uid && canWrite()
+        && request.resource.data.keys().hasOnly(['data', 'at'])
+        && request.resource.data.data is string && request.resource.data.data.size() <= 40000
+        && request.resource.data.data.matches('data:image/jpeg;base64,.*')
+        && request.resource.data.at == request.time;
+      allow delete: if (signedIn() && request.auth.uid == uid) || isStaff();
+    }
+
+    // ===== 公式の部屋（オーナーだけが追加・解除）=====
+    match /officialRooms/{code} {
+      allow read: if signedIn();
+      allow create: if isOwner()
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 30
+        && request.resource.data.desc is string && request.resource.data.desc.size() <= 60
+        && request.resource.data.by == myUname()
+        && request.resource.data.keys().hasOnly(['name', 'desc', 'by', 'createdAt']);
+      allow delete: if isOwner();
+    }
+
+    // ===== 自分が参加したオープンチャットの一覧（本人だけが読み書きできる）=====
+    match /userRooms/{uid}/items/{code} {
+      allow read, delete: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['code', 'name', 'official', 'at'])
+        && request.resource.data.code == code
+        && request.resource.data.name is string && request.resource.data.name.size() <= 30
+        && request.resource.data.official is bool;
+    }
+
+    // ===== オープンチャット =====
+    match /rooms/{code} {
+      allow get: if signedIn();
+      allow list: if isStaff();            // 部屋の一覧を見られるのは owner と admin
+      allow create: if canWrite() && mine()
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 30;
+      allow delete: if isStaff();
+
+      match /messages/{msgId} {
+        allow read: if signedIn();
+        allow create: if canWrite() && request.resource.data.uid == request.auth.uid
+          && request.resource.data.uname == myUname()
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 200
+          && request.resource.data.get('replyTo', '') is string
+          && request.resource.data.get('replyTo', '').size() <= 40
+          && (!('img' in request.resource.data)
+              || (request.resource.data.img == msgId && existsAfter(/databases/$(database)/documents/images/$(msgId))));
+        allow delete: if isStaff();
+      }
+    }
+  }
+}
+RULES_END
+=====================================================================
+-->
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>focusCHAT</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0f1f'/%3E%3Cpath d='M6 12V6h6M20 6h6v6M26 20v6h-6M12 26H6v-6' fill='none' stroke='%23ffbf47' stroke-width='2.5'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%236f7dff'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #0b0f1f; --panel: #141a33; --panel2: #1b2347; --ink: #e9edff; --sub: #8f9acb;
+    --line: #28305a; --accent: #6f7dff; --accent-ink: #fff; --focus: #ffbf47; --name: #7fe0c3; --mine: #3441d1;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; color: var(--ink);
+    background: radial-gradient(900px 380px at 50% -140px, #1f2a68 0%, transparent 70%) no-repeat, var(--bg);
+    font: 15px/1.75 "Hiragino Sans", "Yu Gothic", Meiryo, sans-serif; min-height: 100vh; }
+  a { color: #9aa6ff; }
+  header { position: sticky; top: 0; z-index: 5; background: rgba(11, 15, 31, .85); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+  .bar { max-width: 860px; margin: 0 auto; padding: 12px 16px; display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
+  .logo { margin-right: auto; font-family: "Segoe UI", "Arial Black", "Helvetica Neue", Arial, sans-serif; font-weight: 800; font-size: 19px; letter-spacing: .02em;
+    color: var(--ink); text-decoration: none; padding: 4px 12px; }
+  .logo span { font-weight: 300; }
+  nav { display: flex; gap: 4px; }
+  nav a { color: var(--sub); text-decoration: none; padding: 5px 12px; border-radius: 999px; font-weight: 700; font-size: 14px; }
+  nav a:hover { color: var(--ink); }
+  nav a.on { color: var(--ink); background: var(--panel2); box-shadow: inset 0 0 0 1px var(--line); }
+  .who { font-size: 13px; color: var(--sub); }
+  main { max-width: 860px; margin: 0 auto; padding: 22px 16px 80px; }
+  h1 { font-size: 22px; margin: 6px 0 16px; letter-spacing: .02em; }
+  h2 { font-size: 14px; margin: 18px 0 8px; }
+
+  button { font: inherit; font-weight: 700; cursor: pointer; border: 1px solid var(--accent); background: var(--accent);
+    color: var(--accent-ink); padding: 7px 18px; border-radius: 999px; transition: filter .15s, transform .05s; }
+  button:hover { filter: brightness(1.12); } button:active { transform: translateY(1px); }
+  button.ghost { background: transparent; color: #b4bdff; border-color: var(--line); }
+  header button { background: transparent; border-color: var(--line); color: var(--ink); padding: 3px 12px; font-size: 13px; }
+  button:focus-visible, a:focus-visible { outline: 2px solid var(--focus); outline-offset: 3px; }
+  input, textarea { font: inherit; width: 100%; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px;
+    background: #0e1330; color: var(--ink); }
+  input::placeholder, textarea::placeholder { color: #66719f; }
+  input:focus, textarea:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(111, 125, 255, .25); }
+  textarea { resize: vertical; min-height: 90px; }
+  label { display: block; font-size: 13px; color: var(--sub); } label input { margin-top: 4px; color: var(--ink); font-size: 15px; }
+  .box { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 18px; }
+  .box > * + * { margin-top: 10px; }
+  .row { display: flex; gap: 8px; }
+  .muted { color: var(--sub); font-size: 13px; }
+  .err { color: #ff8a8a; font-size: 14px; min-height: 1.2em; }
+
+  /* ピント合わせ風のコーナーブラケット（フォーカス／ホバーで出現） */
+  .logo, .threads li, .room, .box { position: relative; }
+  .logo::after, .threads li::after, .room::after, .box::after {
+    content: ""; position: absolute; inset: -4px; pointer-events: none; opacity: 0; transition: opacity .15s;
+    --c: var(--focus);
+    background:
+      linear-gradient(var(--c), var(--c)) 0 0 / 12px 2px, linear-gradient(var(--c), var(--c)) 0 0 / 2px 12px,
+      linear-gradient(var(--c), var(--c)) 100% 0 / 12px 2px, linear-gradient(var(--c), var(--c)) 100% 0 / 2px 12px,
+      linear-gradient(var(--c), var(--c)) 0 100% / 12px 2px, linear-gradient(var(--c), var(--c)) 0 100% / 2px 12px,
+      linear-gradient(var(--c), var(--c)) 100% 100% / 12px 2px, linear-gradient(var(--c), var(--c)) 100% 100% / 2px 12px;
+    background-repeat: no-repeat; }
+  .logo::after { opacity: 1; inset: 0; }
+  .threads li:hover::after, .room:hover::after, .box:focus-within::after { opacity: 1; }
+
+  /* スレッド一覧 */
+  .threads { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+  .threads li { padding: 13px 10px; border-bottom: 1px solid var(--line); display: flex; gap: 12px; align-items: baseline; }
+  .threads .t { flex: 1; min-width: 0; overflow-wrap: anywhere; font-weight: 700; font-size: 16px; color: var(--ink); text-decoration: none; }
+  .threads .t::before { content: ""; position: absolute; inset: 0; } /* 行全体をクリック可能に */
+  .threads .n { color: var(--focus); font-weight: 700; font-variant-numeric: tabular-nums; }
+
+  /* レス */
+  .post { padding: 14px 6px; border-bottom: 1px solid var(--line); }
+  .post .head { font-size: 13px; color: var(--sub); }
+  .post .no { font-family: "Segoe UI", "Arial Black", "Helvetica Neue", Arial, sans-serif; color: var(--focus); font-weight: 800; margin-right: 10px; }
+  .post .nm { color: var(--name); font-weight: 700; margin-right: 10px; }
+  .body { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: 4px; }
+
+  /* チャット */
+  .rooms { display: grid; gap: 10px; }
+  .room { display: flex; align-items: center; gap: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 14px 16px; text-decoration: none; color: var(--ink); }
+  .room b { display: block; font-size: 16px; } .room small { color: var(--sub); }
+  .badge { background: var(--focus); color: #1a1300; font-size: 12px; font-weight: 700; padding: 1px 10px; border-radius: 999px; vertical-align: middle; }
+  .log { background: #0e1330; border: 1px solid var(--line); border-radius: 10px; height: min(58vh, 540px); overflow-y: auto;
+    padding: 12px 14px; display: flex; flex-direction: column; }
+  .msg { width: fit-content; max-width: 80%; background: var(--panel2); padding: 6px 14px 8px; margin: 5px 0; border-radius: 14px 14px 14px 3px; }
+  .msg.mine { margin-left: auto; background: var(--mine); border-radius: 14px 14px 3px 14px; }
+  .msg .nm { color: var(--name); font-weight: 700; font-size: 12px; }
+  .msg.mine .nm { color: #cfd5ff; }
+  .msg time { color: var(--sub); font-size: 11px; margin-left: 8px; }
+  .msg.mine time { color: #b4bcff; }
+  .codebox { display: inline-flex; gap: 10px; align-items: center; background: var(--panel); border: 1px solid var(--focus);
+    border-radius: 8px; padding: 3px 4px 3px 14px; font-family: "Segoe UI", "Arial Black", "Helvetica Neue", Arial, sans-serif; font-weight: 800; letter-spacing: .14em; color: var(--focus); }
+  .codebox button { font-family: sans-serif; letter-spacing: 0; }
+
+  dialog { border: 1px solid var(--line); border-radius: 14px; padding: 20px; width: min(400px, 92vw); background: var(--panel); color: var(--ink); }
+  dialog::backdrop { background: rgba(3, 6, 18, .7); backdrop-filter: blur(3px); }
+  dialog form > * + * { margin-top: 12px; }
+  .tabs { display: flex; gap: 6px; }
+  .tabs button { flex: 1; }
+  .tabs button:not(.on) { background: transparent; color: #b4bdff; border-color: var(--line); }
+  .tag { display: inline-block; margin-left: 6px; padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: var(--focus); color: #1a1300; vertical-align: middle; line-height: 1.7; }
+  .tag[hidden] { display: none; }
+  .tag.admin { background: var(--accent); color: #fff; }
+  .tag.mod { background: transparent; color: var(--name); border: 1px solid var(--name); }
+  .tag.gray { background: var(--panel2); color: var(--sub); border: 1px solid var(--line); }
+  .tag.red { background: #c23b4e; color: #fff; }
+  .uid { color: var(--sub); font-size: 12px; margin-right: 6px; }
+  button.sm { padding: 3px 12px; font-size: 13px; }
+  button.danger { background: #c23b4e; border-color: #c23b4e; color: #fff; }
+  .box.warn { border-color: #c23b4e; color: #ffb3bd; }
+  .urow { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 10px 4px; border-bottom: 1px solid var(--line); }
+  .urow .who2 { flex: 1; min-width: 160px; overflow-wrap: anywhere; }
+  .sync { background: #c23b4e; color: #fff; text-align: center; padding: 6px 12px; font-size: 14px; }
+  .counter { display: block; text-align: right; font-size: 12px; color: var(--sub); margin-top: 2px; }
+  .counter.over { color: #ff8a8a; font-weight: 700; }
+  .avatar { display: inline-flex; width: 24px; height: 24px; border-radius: 50%; background: var(--panel2) center / cover no-repeat; color: var(--sub); font-size: 12px; font-weight: 700; align-items: center; justify-content: center; vertical-align: middle; margin-right: 6px; border: 1px solid var(--line); flex: none; }
+  .avatar.big { width: 56px; height: 56px; font-size: 22px; margin-right: 10px; }
+  .pimg img { display: block; max-width: 100%; max-height: 220px; border-radius: 6px; margin-top: 6px; cursor: zoom-in; }
+  .pimg img.big { max-height: none; cursor: zoom-out; }
+  .attach { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+  .preview { display: flex; gap: 8px; align-items: center; }
+  .preview[hidden] { display: none; }
+  .preview img { max-height: 80px; border-radius: 6px; }
+  .tag.vip { background: linear-gradient(135deg, #ffe27a, #ff9f1a); color: #3a2300; }
+  input[type=checkbox] { width: auto; margin-right: 6px; }
+  label.chk { display: flex; align-items: center; color: var(--ink); font-size: 14px; }
+  button.seg { background: transparent; color: var(--ink); border-color: var(--line); padding: 5px 14px; }
+  button.seg.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .optrow { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
+  .optrow > b { font-size: 13px; color: var(--sub); margin-right: 4px; }
+  .gres { font-size: 20px; line-height: 2; overflow-wrap: anywhere; }
+  .reels { display: flex; gap: 10px; font-size: 44px; }
+  .reel { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 4px 12px; }
+  .verdict { font-weight: 800; font-size: 20px; margin-top: 6px; }
+  .verdict.win { color: #5be3a1; } .verdict.lose { color: #ff8a8a; } .verdict.draw { color: var(--focus); }
+  .gcard { display: inline-block; min-width: 40px; padding: 1px 7px; margin: 0 3px; border: 1px solid var(--line); border-radius: 6px; background: #fff; color: #111; text-align: center; font-weight: 700; font-size: 17px; }
+  .gcard.red { color: #c23b4e; }
+  .gcard.hana { background: #fbf3e0; color: #3a2a10; }
+  .rank { width: 34px; font-weight: 800; color: var(--focus); font-size: 18px; text-align: center; flex: none; }
+  .spark { color: var(--accent); margin: 4px 0; } .spark svg { width: 100%; height: 50px; display: block; }
+  .up { color: #ff8a8a; font-weight: 700; } .down { color: #6fb7ff; font-weight: 700; }
+  .stockcard input[type=number] { max-width: 140px; }
+  .toast.ok { background: #1f8f6a; }
+  .pts { margin: 0 8px 0 4px; color: var(--focus); font-weight: 700; text-decoration: none; }
+  .mtabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
+  .mtabs a { padding: 5px 14px; border-radius: 999px; border: 1px solid var(--line); color: var(--sub); text-decoration: none; font-weight: 700; font-size: 14px; }
+  .mtabs a.on { background: var(--panel2); color: var(--ink); }
+  .price { color: var(--focus); font-weight: 800; white-space: nowrap; }
+  .price.big { font-size: 26px; }
+  .toast { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); background: #c23b4e; color: #fff; padding: 10px 16px; border-radius: 8px; z-index: 20; max-width: 90vw; }
+  #cfmMsg { margin: 0; }
+  .threads li.pin { background: rgba(255, 191, 71, .07); }
+  details.box summary { cursor: pointer; font-weight: 700; }
+  .tools { margin: 0 0 12px; flex-wrap: wrap; }
+  .msg .mtools { float: right; display: flex; gap: 6px; margin-left: 10px; }
+  .post .reply { float: right; }
+  .post, .msg { scroll-margin-top: 80px; }
+  .anc { color: #9aa6ff; cursor: pointer; text-decoration: underline; }
+  .anc:hover, .anc:focus-visible { color: var(--focus); }
+  .refs { margin-top: 4px; font-size: 13px; color: var(--sub); }
+  .refs .anc { margin-right: 8px; }
+  .pop { position: fixed; z-index: 30; max-width: min(420px, 90vw); background: var(--panel2); border: 1px solid var(--focus); border-radius: 8px; padding: 8px 12px; font-size: 14px; pointer-events: none; box-shadow: 0 6px 24px rgba(0, 0, 0, .5); }
+  .pop .head { font-size: 13px; color: var(--sub); }
+  .quote { border-left: 3px solid var(--focus); background: rgba(0, 0, 0, .2); padding: 2px 8px; margin: 4px 0; font-size: 13px; color: var(--sub); cursor: pointer; border-radius: 0 6px 6px 0; overflow-wrap: anywhere; clear: both; }
+  .quote b { color: var(--name); }
+  .quote.gone { cursor: default; }
+  .replybar { display: flex; gap: 8px; align-items: center; margin-top: 8px; padding: 6px 10px; background: var(--panel2); border-left: 3px solid var(--focus); border-radius: 6px; font-size: 13px; }
+  .replybar[hidden], .pop[hidden] { display: none; }
+  @keyframes flash { from { box-shadow: 0 0 0 3px var(--focus); } to { box-shadow: 0 0 0 3px transparent; } }
+  .flash { animation: flash 1.6s ease-out; }
+  @media (prefers-reduced-motion: reduce) { .flash { animation: none; box-shadow: 0 0 0 3px var(--focus); } }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<header><div class="bar">
+  <a class="logo" href="#/" aria-label="focusCHAT トップへ"><span>focus</span>CHAT</a>
+  <nav><a id="navT" href="#/">スレッド</a><a id="navC" href="#/chat">オープンチャット</a><a id="navD" href="#/dm" hidden>DM</a><a id="navF" href="#/friends" hidden>フレンド</a><a id="navM" href="#/market" hidden>マーケット</a><a id="navG" href="#/game" hidden>ゲーム</a><a id="navA" href="#/admin" hidden>管理</a><a id="navS" href="#/account" hidden>アカウント設定</a></nav>
+  <span id="userArea"></span>
+</div></header>
+<div id="sync" class="sync" role="status" hidden>サーバーに接続できていません。投稿が他の端末に届いていない可能性があります。通信状態を確認してください。</div>
+<main id="view"></main>
+
+<dialog id="authDlg">
+  <form method="dialog" id="authForm">
+    <div class="tabs">
+      <button type="button" id="tabLogin" class="on">ログイン</button>
+      <button type="button" id="tabReg">新規登録</button>
+    </div>
+    <div id="nameWrap" hidden><label>表示名<input id="aName" maxlength="20" autocomplete="nickname"></label></div>
+    <label>ユーザーID（半角英数字と _ ・3〜20文字）<input id="aMail" required pattern="[A-Za-z0-9_]{3,20}" maxlength="20" autocomplete="username" autocapitalize="none"></label>
+    <label>パスワード（6文字以上）<input id="aPass" type="password" minlength="6" required autocomplete="current-password"></label>
+    <div class="err" id="aErr" role="alert"></div>
+    <div class="row">
+      <button type="submit" id="aSubmit">ログイン</button>
+      <button type="button" class="ghost" id="aCancel">閉じる</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="cfmDlg">
+  <form method="dialog">
+    <p id="cfmMsg"></p>
+    <div class="row">
+      <button type="button" class="danger" id="cfmOk">実行する</button>
+      <button type="button" class="ghost" id="cfmNo">キャンセル</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="ptDlg">
+  <form method="dialog">
+    <p id="ptWho"></p>
+    <p id="ptNow" class="muted"></p>
+    <label>ポイント数<input id="ptAmt" type="number" min="0" step="1" inputmode="numeric"></label>
+    <div class="row">
+      <button type="button" id="ptAdd">加算</button>
+      <button type="button" id="ptSub" class="ghost">減算</button>
+      <button type="button" id="ptSet" class="ghost">この値にする</button>
+    </div>
+    <div class="err" id="ptErr" role="alert"></div>
+    <button type="button" class="ghost" id="ptClose">閉じる</button>
+  </form>
+</dialog>
+<div id="toast" class="toast" role="alert" hidden></div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence, onAuthStateChanged, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, updateProfile, reauthenticateWithCredential, EmailAuthProvider, deleteUser }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { initializeFirestore, collection, doc, getDoc, getDocs, setDoc, deleteDoc, updateDoc, onSnapshot, query, orderBy, where, limit, serverTimestamp, increment, writeBatch, addDoc }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyDaOyT5NINaf5QnNTOxTSr-tpTXVdRtlPk",
+  authDomain: "focuschat-aaf0c.firebaseapp.com",
+  projectId: "focuschat-aaf0c",
+  storageBucket: "focuschat-aaf0c.firebasestorage.app",
+  messagingSenderId: "737065250855",
+  appId: "1:737065250855:web:eaa54b0ccaa12acd66de02",
+};
+
+const app = initializeApp(firebaseConfig);
+// ログイン情報をブラウザに保存する（保存できる場所を順に試す）。アプリを閉じても、ログインしたままになる
+const auth = initializeAuth(app, { persistence: [indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence] });
+
+// ログインの有効期間：最後にログインしてから30日
+const LOGIN_DAYS = 30;
+const loginExpired = (u) => {
+  const t = Date.parse(u?.metadata?.lastSignInTime || "");
+  return !!t && Date.now() - t > LOGIN_DAYS * 24 * 60 * 60 * 1000;
+};
+const checkExpiry = () => { if (auth.currentUser && loginExpired(auth.currentUser)) { signOut(auth); notify("ログインから30日たったため、ログアウトしました。もう一度ログインしてください。"); } };
+setInterval(checkExpiry, 60 * 60 * 1000);                                       // 開きっぱなしの場合は1時間ごとに確認
+document.addEventListener("visibilitychange", () => { if (!document.hidden) checkExpiry(); });
+// 埋め込み環境（Canvaなど）でも通信できるよう、必要なら自動でロングポーリングに切り替える
+const db = initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
+
+// オーナーは「ユーザーID」ではなく、Firebaseが発行する固有のUIDで決める。
+// UIDは Firestore の config/owner に保存してあり、アプリからは書き換えられない（コンソールからだけ変更できる）。
+// 本当の判定は firestore.rules 側で行い、この画面側の判定は表示のため。
+let OWNER = { uid: null, uname: null };
+let ownerState = "loading";   // loading / ok / missing / error（アカウント設定の確認表示に使う）
+const ID_DOMAIN = "focuschat.example.com";
+
+// 公式部屋：最初から存在する（Firestoreに作らなくても動く）
+const OFFICIAL = [
+  { code: "OFFICIAL-LOUNGE", name: "公式ラウンジ", desc: "だれでも自由に雑談できる部屋" },
+  { code: "OFFICIAL-HELP",   name: "公式 質問・相談", desc: "使い方やお悩みはこちら" },
+];
+
+/* ---------- 小さな道具 ---------- */
+const $ = (s) => document.querySelector(s);
+const view = $("#view");
+let user = null;
+let cleanup = () => {};
+let dmDocs = [], dmHook = null, friendDocs = [], friendHook = null, routeTok = 0;
+let wallet = null, walletMaking = false, claimBusy = false, marketHook = null;   // ポイントの財布と、マーケット画面の再描画   // DM一覧・一覧画面の再描画・画面切り替えの目印
+let stopMe = () => {};
+let me = { owner: false, admin: false, mod: false, banned: false };
+
+const canMod = () => me.owner || me.admin || me.mod;   // スレッドのロック・削除ができる
+const isStaff = () => me.owner || me.admin;                       // owner か admin
+const blocked = () => !me.owner && me.banned;    // 書き込み禁止状態
+const uidOf = () => user.email.split("@")[0];
+const myName = () => user?.displayName || "名無しさん";
+const snapOpt = { serverTimestamps: "estimate" };
+
+function h(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "class") e.className = v;
+    else e.setAttribute(k, v);
+  }
+  for (const c of kids.flat(Infinity)) if (c != null) e.append(c);
+  return e;
+}
+const fmt = (ts) => ts ? ts.toDate().toLocaleString("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+// 名前 + @ユーザーID（IDはルールで本人確認済み）。オーナーにはバッジ
+const nameTag = (uname, name, uid) => [
+  uid ? avatar(uid, name) : null,
+  h("span", { class: "nm" }, name || "名無しさん"),
+  uname ? (user && uname !== user.email.split("@")[0]
+    ? h("a", { class: "uid", href: "#/dm/" + uname, title: "この人にDMを送る" }, "@" + uname)
+    : h("span", { class: "uid" }, "@" + uname)) : null,
+  uname ? roleTag(uname) : null,
+  uname ? vipTag(uname) : null,
+];
+// 役割バッジ。管理者・モデレーターの一覧が変わったら、開いている画面のバッジもその場で更新する
+const staffRoles = new Map();   // ユーザーID → { label, cls, src }
+function setRoleTag(el) {
+  const id = el.dataset.rb, r = staffRoles.get(id);
+  if (OWNER.uname && id === OWNER.uname) { el.textContent = "オーナー"; el.className = "tag"; el.hidden = false; }
+  else if (r) { el.textContent = r.label; el.className = "tag " + r.cls; el.hidden = false; }
+  else el.hidden = true;
+}
+function roleTag(uname) {
+  const el = h("span", { class: "tag", "data-rb": uname, hidden: "" });
+  setRoleTag(el);
+  return el;
+}
+// VIPバッジ（本人が、表示・非表示を切り替えられる）
+const vipUsers = new Map();   // ユーザーID → バッジを表示するか
+function setVipTag(el) { el.hidden = vipUsers.get(el.dataset.vp) !== true; }
+function vipTag(uname) {
+  const el = h("span", { class: "tag vip", "data-vp": uname, hidden: "" }, "VIP");
+  setVipTag(el);
+  return el;
+}
+const applyBadges = () => { document.querySelectorAll("[data-rb]").forEach(setRoleTag); document.querySelectorAll("[data-vp]").forEach(setVipTag); };
+onSnapshot(collection(db, "vips"), (snap) => {
+  vipUsers.clear();
+  snap.docs.forEach((d) => { const v = d.data(); if (v.uname) vipUsers.set(v.uname, v.show === true); });
+  applyBadges();
+}, () => {});
+const watchRole = (col, label, cls) => onSnapshot(collection(db, col), (snap) => {
+  for (const [k, v] of [...staffRoles]) if (v.src === col) staffRoles.delete(k);
+  snap.docs.forEach((d) => { const u = d.data().uname; if (u) staffRoles.set(u, { label, cls, src: col }); });
+  applyBadges();
+}, () => {});
+watchRole("roles", "管理者", "admin");
+watchRole("mods", "モデレーター", "mod");
+// ユーザーIDが syuryo のアカウントでログインしたとき、オーナーがまだ登録されていなければ、そのUIDを自動で登録する。
+// 登録できるのは最初の1回だけ（ルールで、以後の変更・削除は禁止）。登録後は、UIDで固定される。
+let claiming = false;
+async function maybeClaimOwner() {
+  if (!user || ownerState !== "missing" || claiming) return;
+  if (user.email !== "syuryo@" + ID_DOMAIN) return;
+  claiming = true;
+  try { await setDoc(doc(db, "config", "owner"), { uid: user.uid, uname: "syuryo" }); }
+  catch (e) { console.warn("owner claim:", e.code); }
+  claiming = false;
+}
+onSnapshot(doc(db, "config", "owner"), (d) => {
+  OWNER = d.exists() ? { uid: d.data().uid || null, uname: d.data().uname || null } : { uid: null, uname: null };
+  ownerState = d.exists() ? "ok" : "missing";
+  if (user) setMe({ owner: !!OWNER.uid && user.uid === OWNER.uid });
+  applyBadges();
+  maybeClaimOwner();
+  if (location.hash.startsWith("#/account")) route();
+}, () => { ownerState = "error"; if (location.hash.startsWith("#/account")) route(); });
+const banBanner = () => h("div", { class: "box warn" }, "現在、書き込み・スレッド作成・チャット送信ができません（BAN中）。");
+let syncTimer, toastTimer;
+// ページ内の確認ダイアログ（confirm()の代わり）
+function askConfirm(msg) {
+  return new Promise((resolve) => {
+    const d = $("#cfmDlg");
+    $("#cfmMsg").textContent = msg;
+    let result = false;
+    $("#cfmOk").onclick = () => { result = true; d.close(); };
+    $("#cfmNo").onclick = () => d.close();
+    d.onclose = () => resolve(result);
+    d.showModal();
+  });
+}
+// ページ内の通知（alert()の代わり）
+function notify(msg, ok = false) {
+  const t = $("#toast");
+  t.textContent = msg; t.hidden = false; t.classList.toggle("ok", ok);
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, 7000);
+}
+// サーバーに届いていない（キャッシュだけ）状態が4秒続いたら警告を出す
+function watchSync(snap) {
+  clearTimeout(syncTimer);
+  const el = $("#sync");
+  if (snap.metadata.fromCache) syncTimer = setTimeout(() => { el.hidden = false; }, 4000);
+  else el.hidden = true;
+}
+// 「>>番号」を、押せるアンカーに変換する（文字はテキストとして扱うので安全）
+function linkify(text, makeAnchor) {
+  const out = []; let last = 0;
+  for (const m of text.matchAll(/>>(\d{1,4})/g)) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    out.push(makeAnchor(+m[1]));
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+// 該当の要素までスクロールして、一瞬ハイライトする
+function flash(el) {
+  if (!el) return;
+  el.scrollIntoView({ block: "center" });
+  el.classList.remove("flash"); void el.offsetWidth; el.classList.add("flash");
+}
+const excerpt = (t, n = 40) => (t.length > n ? t.slice(0, n) + "…" : t);
+// 投稿の文字数の上限と、スパム対策（同じ文字が3文字以上続く投稿はできない）
+const MAX_LEN = 200;
+const hasRepeat = (t) => /(\S)\1{2,}/u.test(t);
+// 問題があればメッセージを返す。なければ null
+function checkText(t) {
+  if (t.length > MAX_LEN) return MAX_LEN + "文字以内にしてください（いま" + t.length + "文字です）。";
+  if (hasRepeat(t)) return "同じ文字が3文字以上続いているため、投稿できません。（例：「あああ」「www」）";
+  return null;
+}
+// 入力欄の下に出す「文字数 / 上限」と警告
+function withCounter(el) {
+  const c = h("span", { class: "counter" });
+  const upd = () => {
+    const n = el.value.length, rep = hasRepeat(el.value);
+    c.textContent = n + " / " + MAX_LEN + (rep ? "　同じ文字が3文字以上続いているため、投稿できません" : "");
+    c.classList.toggle("over", n > MAX_LEN || rep);
+  };
+  el.addEventListener("input", upd); upd();
+  return c;
+}
+const refreshCounter = (el) => el.dispatchEvent(new Event("input"));   // プログラムで値を変えたときに呼ぶ
+// 画面の更新を、最大7.5秒に1回にまとめる（軽くするため）。自分の書き込みは、すぐに反映する
+const REFRESH_MS = 7500;
+function lazy(render) {
+  let last = 0, timer = null, latest = null;
+  const run = () => { clearTimeout(timer); timer = null; last = Date.now(); render(latest); };
+  const cb = (snap) => {
+    latest = snap;
+    const wait = REFRESH_MS - (Date.now() - last);
+    if (snap.metadata?.hasPendingWrites || wait <= 0) run();
+    else if (!timer) timer = setTimeout(run, wait);
+  };
+  cb.stop = () => { clearTimeout(timer); timer = null; };
+  return cb;
+}
+
+/* ---------- 画像・アイコン（小さく圧縮して、Firestoreに保存する） ---------- */
+const IMG_PREFIX = "data:image/jpeg;base64,";
+const imgCache = new Map();    // 画像ID → データ（読み込み済み）
+const iconCache = new Map();   // ユーザーUID → アイコンのデータ（なければ null）
+async function loadBitmap(file) {
+  if (!file.type.startsWith("image/")) throw new Error("画像ファイルを選んでください。");
+  if (file.size > 15 * 1024 * 1024) throw new Error("ファイルが大きすぎます（15MBまで）。");
+  try { return await createImageBitmap(file); }
+  catch {
+    return await new Promise((res, rej) => {
+      const url = URL.createObjectURL(file), im = new Image();
+      im.onload = () => { URL.revokeObjectURL(url); res(im); };
+      im.onerror = () => { URL.revokeObjectURL(url); rej(new Error("この画像は読み込めませんでした。")); };
+      im.src = url;
+    });
+  }
+}
+// 画像を縮小して JPEG にする（透明部分は白）。サイズに収まるまで、小さく・薄くしていく
+async function compressImage(file, { maxEdge = 960, maxChars = 350000, square = false, q = 0.75 } = {}) {
+  const bmp = await loadBitmap(file);
+  const w = bmp.width ?? bmp.naturalWidth, ht = bmp.height ?? bmp.naturalHeight;
+  let edge = maxEdge, quality = q;
+  for (let i = 0; i < 8; i++) {
+    const c = document.createElement("canvas"), ctx = c.getContext("2d");
+    if (square) {
+      const side = Math.min(w, ht);
+      c.width = c.height = Math.max(1, Math.min(edge, side));
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(bmp, (w - side) / 2, (ht - side) / 2, side, side, 0, 0, c.width, c.height);
+    } else {
+      const sc = Math.min(1, edge / Math.max(w, ht));
+      c.width = Math.max(1, Math.round(w * sc)); c.height = Math.max(1, Math.round(ht * sc));
+      ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.drawImage(bmp, 0, 0, c.width, c.height);
+    }
+    const url = c.toDataURL("image/jpeg", quality);
+    if (url.startsWith(IMG_PREFIX) && url.length <= maxChars) return url;
+    edge = Math.round(edge * 0.8); quality = Math.max(0.45, quality - 0.07);
+  }
+  throw new Error("画像を小さくできませんでした。別の画像を試してください。");
+}
+function getImageData(id) {
+  if (imgCache.has(id)) return Promise.resolve(imgCache.get(id));
+  return getDoc(doc(db, "images", id)).then((d) => {
+    const v = d.exists() ? d.data().data : null;
+    const ok = typeof v === "string" && v.startsWith(IMG_PREFIX) ? v : null;
+    imgCache.set(id, ok);
+    return ok;
+  });
+}
+const imgObserver = "IntersectionObserver" in window
+  ? new IntersectionObserver((entries) => entries.forEach((e) => { if (e.isIntersecting) { imgObserver.unobserve(e.target); e.target._load?.(); } }), { rootMargin: "200px" })
+  : null;
+// 投稿の画像。画面に近づいたときに、はじめて読み込む（読み込みは1回だけ）
+function imageNode(id) {
+  const box = h("div", { class: "pimg" }, h("span", { class: "muted" }, "画像を読み込み中…"));
+  const show = (data) => {
+    if (!data) { box.replaceChildren(h("span", { class: "muted" }, "（画像を表示できません）")); return; }
+    const im = h("img", { src: data, alt: "投稿された画像" });
+    im.addEventListener("click", () => im.classList.toggle("big"));
+    box.replaceChildren(im);
+  };
+  const load = () => getImageData(id).then(show).catch(() => show(null));
+  if (imgCache.has(id)) show(imgCache.get(id));
+  else if (imgObserver) { box._load = load; imgObserver.observe(box); }
+  else load();
+  return box;
+}
+// 画像を選んで、小さくして、プレビューを出す部品。選んだ画像は state.dataUrl に入る
+function imagePicker() {
+  const state = { dataUrl: null };
+  const file = h("input", { type: "file", accept: "image/*", hidden: "" });
+  const prev = h("div", { class: "preview", hidden: "" });
+  const msg = h("span", { class: "muted", role: "status" });
+  const clear = () => { state.dataUrl = null; prev.hidden = true; prev.replaceChildren(); file.value = ""; };
+  file.addEventListener("change", async () => {
+    const f = file.files?.[0];
+    if (!f) return;
+    msg.className = "muted"; msg.textContent = "画像を小さくしています…";
+    try {
+      state.dataUrl = await compressImage(f);
+      prev.replaceChildren(h("img", { src: state.dataUrl, alt: "添付する画像" }), h("button", { type: "button", class: "ghost sm", onclick: clear }, "取り消し"));
+      prev.hidden = false; msg.textContent = "";
+    } catch (e) { clear(); msg.className = "err"; msg.textContent = e.message || "画像を読み込めませんでした。"; }
+  });
+  return { state, clear, node: h("div", { class: "attach" }, h("button", { type: "button", class: "ghost sm", onclick: () => file.click() }, "画像を添付"), file, msg, prev) };
+}
+function getIcon(uid) {
+  if (iconCache.has(uid)) return Promise.resolve(iconCache.get(uid));
+  return getDoc(doc(db, "icons", uid)).then((d) => {
+    const v = d.exists() ? d.data().data : null;
+    const ok = typeof v === "string" && v.startsWith(IMG_PREFIX) ? v : null;
+    iconCache.set(uid, ok);
+    return ok;
+  }).catch(() => null);
+}
+// アイコン（画像がなければ、名前の1文字の丸）
+function avatar(uid, name) {
+  const el = h("span", { class: "avatar", "aria-hidden": "true" }, [...(name || "?")][0]);
+  const show = (data) => { if (data) { el.textContent = ""; el.style.backgroundImage = 'url("' + data + '")'; } };
+  if (iconCache.has(uid)) show(iconCache.get(uid)); else getIcon(uid).then(show);
+  return el;
+}
+// メッセージを消す（画像があれば、画像も一緒に消す）
+async function deleteMsg(d) {
+  try {
+    const b = writeBatch(db);
+    b.delete(d.ref);
+    if (d.data().img) b.delete(doc(db, "images", d.data().img));
+    await b.commit();
+  } catch (e) { notify("削除に失敗しました: " + e.code); }
+}
+// コレクション内を全部消す（400件ずつ）
+async function deleteAll(colRef) {
+  for (;;) {
+    const s = await getDocs(query(colRef, limit(200)));
+    if (s.empty) return;
+    const b = writeBatch(db);
+    s.docs.forEach((d) => { b.delete(d.ref); if (d.data().img) b.delete(doc(db, "images", d.data().img)); });   // 画像も一緒に消す
+    await b.commit();
+  }
+}
+
+/* ---------- 自分のプロフィール登録・権限の監視 ---------- */
+function setMe(patch) {
+  const before = JSON.stringify(me);
+  Object.assign(me, patch);
+  if (JSON.stringify(me) !== before) { renderHeader(); route(); }
+}
+async function registerProfile() {
+  const u = user;
+  if (!u) return;
+  try { await setDoc(doc(db, "users", u.uid), { uname: uidOf(), name: myName(), updatedAt: serverTimestamp() }, { merge: true }); }
+  catch (e) { console.warn("users:", e.code); }
+}
+
+/* ---------- 認証（ユーザー登録・ログイン） ---------- */
+const dlg = $("#authDlg");
+let mode = "login";
+function setMode(m) {
+  mode = m;
+  $("#tabLogin").classList.toggle("on", m === "login");
+  $("#tabReg").classList.toggle("on", m === "reg");
+  $("#nameWrap").hidden = m !== "reg";
+  $("#aSubmit").textContent = m === "login" ? "ログイン" : "登録する";
+  $("#aPass").autocomplete = m === "login" ? "current-password" : "new-password";
+  $("#aErr").textContent = "";
+}
+function openAuth(m = "login") { setMode(m); dlg.showModal(); }
+$("#tabLogin").onclick = () => setMode("login");
+$("#tabReg").onclick = () => setMode("reg");
+$("#aCancel").onclick = () => dlg.close();
+
+const AUTH_ERR = {
+  "auth/email-already-in-use": "このユーザーIDは既に使われています。",
+  "auth/invalid-email": "ユーザーIDの形式が正しくありません。",
+  "auth/weak-password": "パスワードは6文字以上にしてください。",
+  "auth/invalid-credential": "ユーザーIDかパスワードが違います。",
+  "auth/operation-not-allowed": "Firebaseコンソールで「メール/パスワード」ログインを有効にしてください。",
+};
+$("#authForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const loginId = $("#aMail").value.trim(), pass = $("#aPass").value;
+  if (!/^[A-Za-z0-9_]{3,20}$/.test(loginId)) { $("#aErr").textContent = "ユーザーIDは半角英数字と _ で3〜20文字にしてください。"; return; }
+  // Firebaseのメール＋パスワード認証を使うため、IDから内部用のメール形式を作る（実際にメールは送られません）
+  const mail = loginId.toLowerCase() + "@" + ID_DOMAIN;
+  try {
+    if (mode === "reg") {
+      const cred = await createUserWithEmailAndPassword(auth, mail, pass);
+      await updateProfile(cred.user, { displayName: $("#aName").value.trim() || "名無しさん" });
+      user = auth.currentUser; renderHeader(); registerProfile();
+    } else {
+      await signInWithEmailAndPassword(auth, mail, pass);
+    }
+    dlg.close();
+  } catch (err) {
+    $("#aErr").textContent = AUTH_ERR[err.code] || "エラー: " + err.code;
+  }
+});
+
+function renderHeader() {
+  $("#navA").hidden = !(user && isStaff());
+  $("#navS").hidden = !user;
+  $("#navM").hidden = !user;
+  $("#navG").hidden = !user;
+  updateDmNav(); updateFriendNav();
+  const role = me.owner ? "オーナー" : me.admin ? "管理者" : me.mod ? "モデレーター" : null;
+  $("#userArea").replaceChildren(user
+    ? h("span", { class: "who" }, avatar(user.uid, myName()), myName(), role ? h("span", { class: "tag" + (me.owner ? "" : me.admin ? " admin" : " mod") }, role) : null, wallet ? h("a", { class: "pts", href: "#/market/me", title: "ポイントとマイページ" }, fmtN(wallet.balance) + "pt") : null, " さん ", h("button", { onclick: () => signOut(auth) }, "ログアウト"))
+    : h("button", { onclick: () => openAuth("login") }, "ログイン / 登録"));
+}
+onAuthStateChanged(auth, (u) => {
+  if (u && loginExpired(u)) {   // 30日たっていたらログアウトする（signOut後にもう一度ここが呼ばれる）
+    signOut(auth);
+    notify("ログインから30日たったため、ログアウトしました。もう一度ログインしてください。");
+    return;
+  }
+  stopMe(); stopMe = () => {};
+  user = u; dmDocs = []; friendDocs = []; wallet = null;
+  me = { owner: !!u && !!OWNER.uid && u.uid === OWNER.uid, admin: false, mod: false, banned: false };
+  renderHeader(); route();
+  if (!u) return;
+  const a = onSnapshot(doc(db, "roles", u.uid), (d) => setMe({ admin: d.exists() }), () => {});
+  const b = onSnapshot(doc(db, "bans", u.uid), (d) => setMe({ banned: d.exists() }), () => {});
+  const c = onSnapshot(doc(db, "mods", u.uid), (d) => setMe({ mod: d.exists() }), () => {});
+  const d = onSnapshot(query(collection(db, "dms"), where("members", "array-contains", u.email.split("@")[0])), (snap) => {
+    dmDocs = snap.docs.map((x) => ({ id: x.id, ...x.data(snapOpt) })); updateDmNav(); dmHook?.();
+  }, () => {});
+  const fr = onSnapshot(query(collection(db, "friends"), where("members", "array-contains", u.email.split("@")[0])), (snap) => {
+    friendDocs = snap.docs.map((x) => ({ id: x.id, ...x.data(snapOpt) })); updateFriendNav(); friendHook?.();
+  }, () => {});
+  const w = watchWallet(u);
+  stopMe = () => { a(); b(); c(); d(); fr(); w(); };
+  registerProfile();
+  maybeClaimOwner();
+});
+
+/* ---------- ルーター ---------- */
+function route() {
+  cleanup(); cleanup = () => {}; routeTok++; dmHook = null; friendHook = null; marketHook = null;
+  clearTimeout(syncTimer); $("#sync").hidden = true;
+  const [p, arg] = location.hash.slice(2).split("/");
+  $("#navT").classList.toggle("on", p !== "chat" && p !== "admin" && p !== "account" && p !== "dm" && p !== "friends" && p !== "market" && p !== "game");
+  $("#navG").classList.toggle("on", p === "game");
+  $("#navM").classList.toggle("on", p === "market");
+  $("#navF").classList.toggle("on", p === "friends");
+  $("#navD").classList.toggle("on", p === "dm");
+  $("#navC").classList.toggle("on", p === "chat");
+  $("#navA").classList.toggle("on", p === "admin");
+  $("#navS").classList.toggle("on", p === "account");
+  if (p === "t" && arg) return threadPage(arg);
+  if (p === "chat" && arg) return roomPage(decodeURIComponent(arg).toUpperCase());
+  if (p === "chat") return chatTop();
+  if (p === "admin") return adminPage();
+  if (p === "account") return accountPage();
+  if (p === "dm" && arg) return dmPage(decodeURIComponent(arg).toLowerCase());
+  if (p === "dm") return dmInbox();
+  if (p === "friends") return friendsPage();
+  if (p === "market") return marketPage(arg ? decodeURIComponent(arg) : "");
+  if (p === "game") return gamePage(arg ? decodeURIComponent(arg) : "");
+  threadList();
+}
+addEventListener("hashchange", route);
+
+const loginPrompt = (what) => h("div", { class: "box" },
+  h("p", {}, what + "にはログインが必要です。"),
+  h("button", { onclick: () => openAuth("reg") }, "無料で登録する"), " ",
+  h("button", { class: "ghost", onclick: () => openAuth("login") }, "ログイン"));
+
+/* ---------- スレッド一覧 ---------- */
+function threadList() {
+  const list = h("ul", { class: "threads" });
+  const err = h("div", { class: "err", role: "alert" });
+  const title = h("input", { maxlength: "60", placeholder: "スレッドのタイトル", "aria-label": "スレッドのタイトル" });
+  const body = h("textarea", { maxlength: String(MAX_LEN), placeholder: "最初の書き込み（>>1）", "aria-label": "最初の書き込み" });
+  const bodyCount = withCounter(body);
+
+  const form = !user ? loginPrompt("スレッドを立てる・書き込む") : blocked() ? banBanner()
+    : h("div", { class: "box" }, h("b", {}, "スレッドを立てる"), title, body, bodyCount,
+      h("button", {
+        onclick: async () => {
+          const t = title.value.trim(), b = body.value.trim();
+          if (!t || !b) { err.textContent = "タイトルと本文を入力してください。"; return; }
+          const bad = hasRepeat(t) ? "タイトルに、同じ文字が3文字以上続いているため、投稿できません。" : checkText(b);
+          if (bad) { err.textContent = bad; return; }
+          try {
+            const tRef = doc(collection(db, "threads"));
+            const batch = writeBatch(db);
+            batch.set(tRef, { title: t, authorId: user.uid, uname: uidOf(), authorName: myName(), createdAt: serverTimestamp(), lastPostAt: serverTimestamp(), postCount: 1, locked: false, pinned: false });
+            batch.set(doc(collection(tRef, "posts")), { body: b, authorId: user.uid, uname: uidOf(), authorName: myName(), createdAt: serverTimestamp() });
+            await batch.commit();
+            location.hash = "#/t/" + tRef.id;
+          } catch (e) { err.textContent = "投稿に失敗しました: " + e.code; }
+        }
+      }, "スレッドを立てる"), err);
+
+  const pinList = h("ul", { class: "threads" });
+  const pinWrap = h("div", { hidden: "" }, h("h2", {}, "固定されたスレッド"), pinList);
+  const listHead = h("h2", { hidden: "" }, "すべてのスレッド");
+  view.replaceChildren(h("h1", {}, "スレッド一覧"), form, pinWrap, listHead, list);
+
+  const li = (d, pinned) => {
+    const t = d.data(snapOpt);
+    return h("li", { class: pinned ? "pin" : "" },
+      h("a", { class: "t", href: "#/t/" + d.id }, t.title, pinned ? h("span", { class: "tag" }, "固定") : null, t.locked ? h("span", { class: "tag gray" }, "ロック中") : null),
+      h("span", { class: "n" }, t.postCount + "レス"), h("span", { class: "muted" }, fmt(t.lastPostAt)));
+  };
+  let mainDocs = [], pinnedDocs = [];
+  const last = (d) => d.data(snapOpt).lastPostAt?.toMillis?.() || 0;
+  const renderLists = () => {
+    const pinIds = new Set(pinnedDocs.map((d) => d.id));
+    const pins = pinnedDocs.slice().sort((a, b) => last(b) - last(a));
+    pinList.replaceChildren(...pins.map((d) => li(d, true)));
+    pinWrap.hidden = listHead.hidden = !pins.length;
+    const rest = mainDocs.filter((d) => !pinIds.has(d.id));
+    list.replaceChildren(...(rest.length ? rest.map((d) => li(d, false))
+      : [h("li", { class: "muted" }, pins.length ? "ほかのスレッドはありません。" : "まだスレッドがありません。最初の1つを立ててみましょう。")]));
+  };
+  const onErr = (e) => list.replaceChildren(h("li", { class: "err" }, "読み込みエラー: " + e.code + "（Firestoreのルールを確認）"));
+  const lz1 = lazy((snap) => { mainDocs = snap.docs; renderLists(); });
+  const lz2 = lazy((snap) => { pinnedDocs = snap.docs; renderLists(); });
+  const u1 = onSnapshot(query(collection(db, "threads"), orderBy("lastPostAt", "desc"), limit(50)), { includeMetadataChanges: true },
+    (snap) => { watchSync(snap); lz1(snap); }, onErr);
+  const u2 = onSnapshot(query(collection(db, "threads"), where("pinned", "==", true)), lz2, () => {});
+  cleanup = () => { u1(); u2(); lz1.stop(); lz2.stop(); };
+}
+
+/* ---------- スレッド（レス表示・書き込み・ロック・削除） ---------- */
+function threadPage(id) {
+  const tRef = doc(db, "threads", id);
+  const head = h("h1", {}, "読み込み中…");
+  const tools = h("div", { class: "row tools" });
+  const posts = h("div");
+  const formBox = h("div", { style: "margin:16px 0" });
+  const err = h("div", { class: "err", role: "alert" });
+  const body = h("textarea", { maxlength: String(MAX_LEN), placeholder: "書き込む内容", "aria-label": "書き込む内容" });
+  const bodyCount = withCounter(body);
+  const pick = imagePicker();
+  let locked = false, pinned = false, count = 0;
+
+  const post = async () => {
+    const b = body.value.trim();
+    if (!b) return;
+    const bad = checkText(b);
+    if (bad) { err.textContent = bad; return; }
+    const dataUrl = pick.state.dataUrl;
+    try {
+      const batch = writeBatch(db);
+      const postRef = doc(collection(tRef, "posts"));
+      const data = { body: b, authorId: user.uid, uname: uidOf(), authorName: myName(), createdAt: serverTimestamp() };
+      if (dataUrl) {   // 画像のIDは、書き込みのIDと同じにする
+        data.img = postRef.id;
+        batch.set(doc(db, "images", postRef.id), { ownerId: user.uid, kind: "post", parent: tRef.id, data: dataUrl, at: serverTimestamp() });
+        imgCache.set(postRef.id, dataUrl);
+      }
+      batch.set(postRef, data);
+      batch.update(tRef, { lastPostAt: serverTimestamp(), postCount: increment(1) });
+      await batch.commit();
+      body.value = ""; refreshCounter(body); pick.clear(); err.textContent = "";
+    } catch (e) { err.textContent = "書き込みに失敗しました: " + e.code; }
+  };
+  const renderForm = () => {
+    if (!user) formBox.replaceChildren(loginPrompt("書き込み"));
+    else if (blocked()) formBox.replaceChildren(banBanner());
+    else if (locked && !isStaff()) formBox.replaceChildren(h("div", { class: "box warn" }, "このスレッドはロックされているため、書き込めません。"));
+    else formBox.replaceChildren(h("div", { class: "box" }, body, bodyCount, pick.node, h("button", { onclick: post }, "書き込む"), err));
+  };
+  const delThread = async () => {
+    if (!(await askConfirm("このスレッドと全レスを削除します。元に戻せません。よろしいですか？"))) return;
+    try { await deleteAll(collection(tRef, "posts")); await deleteDoc(tRef); location.hash = "#/"; }
+    catch (e) { notify("削除に失敗しました: " + e.code); }
+  };
+  const smooth = () => (matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth");
+  const toBottom = (behavior = "auto") => requestAnimationFrame(() => window.scrollTo({ top: document.documentElement.scrollHeight, behavior }));
+  const renderTools = () => tools.replaceChildren(
+    canMod() ? h("button", { class: "ghost sm", onclick: () => updateDoc(tRef, { locked: !locked }).catch((e) => notify("失敗しました: " + e.code)) }, locked ? "ロック解除" : "ロックする") : null,
+    me.owner ? h("button", { class: "ghost sm", onclick: () => updateDoc(tRef, { pinned: !pinned }).catch((e) => notify("失敗しました: " + e.code)) }, pinned ? "固定を解除" : "一覧の上に固定する") : null,
+    canMod() ? h("button", { class: "danger sm", onclick: delThread }, "スレッドを削除") : null,
+    h("button", { class: "ghost sm", onclick: () => toBottom(smooth()) }, "↓ 最初のレスへ"));
+
+  let postsData = [];
+  const pop = h("div", { class: "pop", hidden: "" });   // アンカーにカーソルを乗せると出るプレビュー
+  document.body.append(pop);
+  const anchor = (n) => {
+    const a = h("a", { class: "anc", role: "button", tabindex: "0" }, ">>" + n);
+    const go = () => { pop.hidden = true; flash(document.getElementById("p-" + n)); };
+    a.addEventListener("click", go);
+    a.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+    const show = () => {
+      const p = postsData[n - 1];
+      pop.replaceChildren(...(p
+        ? [h("div", { class: "head" }, h("span", { class: "no" }, String(n)), nameTag(p.uname, p.authorName)), h("div", { class: "body" }, excerpt(p.body, 200))]
+        : [h("span", { class: "muted" }, "そのレスはありません")]));
+      pop.hidden = false;
+      const r = a.getBoundingClientRect();
+      pop.style.top = (r.bottom + 6 + pop.offsetHeight > innerHeight ? Math.max(8, r.top - 6 - pop.offsetHeight) : r.bottom + 6) + "px";
+      pop.style.left = Math.max(8, Math.min(r.left, innerWidth - pop.offsetWidth - 8)) + "px";
+    };
+    a.addEventListener("mouseenter", show); a.addEventListener("focus", show);
+    a.addEventListener("mouseleave", () => { pop.hidden = true; }); a.addEventListener("blur", () => { pop.hidden = true; });
+    return a;
+  };
+  // 「返信」ボタン：入力欄に >>番号 を入れる
+  const replyTo = (n) => {
+    if (!user) { openAuth("login"); return; }
+    if (blocked()) { notify("現在、書き込みができません。"); return; }
+    if (locked && !isStaff()) { notify("このスレッドはロックされています。"); return; }
+    const cur = body.value;
+    body.value = (cur && !cur.endsWith("\n") ? cur + "\n" : cur) + ">>" + n + "\n";
+    refreshCounter(body); body.focus(); body.scrollIntoView({ block: "center" });
+  };
+  const renderPosts = () => {
+    const refs = new Map();   // レス番号 → そのレスにアンカーしているレス番号
+    postsData.forEach((p, i) => {
+      const seen = new Set();
+      for (const m of p.body.matchAll(/>>(\d{1,4})/g)) {
+        const n = +m[1];
+        if (n >= 1 && n <= postsData.length && n !== i + 1 && !seen.has(n)) { seen.add(n); if (!refs.has(n)) refs.set(n, []); refs.get(n).push(i + 1); }
+      }
+    });
+    posts.replaceChildren(...postsData.map((p, i) => {   // 番号は古い順に振り、表示は新しい順（大きい番号が上）
+      const no = i + 1, back = refs.get(no);
+      return h("div", { class: "post", id: "p-" + no },
+        h("div", { class: "head" }, h("span", { class: "no" }, String(no)), nameTag(p.uname, p.authorName, p.authorId), fmt(p.createdAt),
+          h("button", { class: "ghost sm reply", onclick: () => replyTo(no) }, "返信")),
+        h("div", { class: "body" }, linkify(p.body, anchor)),
+        p.img ? imageNode(p.img) : null,
+        back ? h("div", { class: "refs" }, "返信: ", back.map((n) => anchor(n))) : null);
+    }).reverse());
+  };
+
+  view.replaceChildren(h("a", { href: "#/" }, "← スレッド一覧"), head, tools, formBox, posts);
+  renderForm(); renderTools();
+
+  const u1 = onSnapshot(tRef, (d) => {
+    if (!d.exists()) { head.textContent = "スレッドが見つかりません"; return; }
+    const t = d.data(); locked = !!t.locked; pinned = !!t.pinned;
+    head.replaceChildren(t.title, pinned ? h("span", { class: "tag" }, "固定") : null, locked ? h("span", { class: "tag gray" }, "ロック中") : null);
+    renderTools(); renderForm();
+  }, (e) => { head.textContent = "読み込みエラー: " + e.code; });
+  const lzPosts = lazy((snap) => {
+    count = snap.size;
+    postsData = snap.docs.map((d) => d.data(snapOpt));
+    renderPosts();   // 新しいレスは一番上に出るので、スクロールは動かさない
+  });
+  const u2 = onSnapshot(query(collection(tRef, "posts"), orderBy("createdAt", "asc")), lzPosts);
+  cleanup = () => { u1(); u2(); lzPosts.stop(); pop.remove(); };
+}
+
+/* ---------- オープンチャット：入口 ---------- */
+const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const newCode = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (n) => CODE_CHARS[n % CODE_CHARS.length]).join("");
+
+function chatTop() {
+  if (!user) { view.replaceChildren(h("h1", {}, "オープンチャット"), loginPrompt("チャット")); return; }
+  const err = h("div", { class: "err", role: "alert" });
+  const codeIn = h("input", { placeholder: "部屋コード（例: K7M2QX）", "aria-label": "部屋コード", maxlength: "20", style: "text-transform:uppercase" });
+  const nameIn = h("input", { placeholder: "部屋の名前（省略可）", "aria-label": "部屋の名前", maxlength: "30" });
+
+  const join = async () => {
+    const code = codeIn.value.trim().toUpperCase();
+    if (!code) return;
+    try {
+      if (!OFFICIAL.some((r) => r.code === code) && !(await getDoc(doc(db, "officialRooms", code))).exists() && !(await getDoc(doc(db, "rooms", code))).exists()) {
+        err.textContent = "その部屋コードの部屋は見つかりません。"; return;
+      }
+      location.hash = "#/chat/" + encodeURIComponent(code);
+    } catch (e) { err.textContent = "エラー: " + e.code; }
+  };
+  const create = async () => {
+    const code = newCode();
+    try {
+      await setDoc(doc(db, "rooms", code), { name: nameIn.value.trim() || "ルーム " + code, authorId: user.uid, uname: uidOf(), createdAt: serverTimestamp() });
+      location.hash = "#/chat/" + code;
+    } catch (e) { err.textContent = "作成に失敗しました: " + e.code; }
+  };
+
+  const roomItem = (r) => h("a", { class: "room", href: "#/chat/" + r.code },
+    h("div", { style: "flex:1" }, h("b", {}, r.name), h("small", {}, r.desc || "")), h("span", { class: "badge" }, "公式"));
+  const officialBox = h("div", { class: "rooms" }, OFFICIAL.map(roomItem));
+  const joinedBox = h("div", { class: "rooms" });
+
+  view.replaceChildren(
+    h("h1", {}, "オープンチャット"),
+    h("h2", { class: "muted" }, "公式の部屋"),
+    officialBox,
+    h("h2", { class: "muted", style: "margin-top:18px" }, "参加中のルーム"),
+    joinedBox,
+    h("div", { class: "box", style: "margin-top:16px" }, h("b", {}, "部屋コードで入る"),
+      h("div", { class: "row" }, codeIn, h("button", { onclick: join }, "入る"))),
+    blocked() ? banBanner() : h("div", { class: "box" }, h("b", {}, "新しい部屋をつくる"), nameIn,
+      h("button", { onclick: create }, "部屋をつくる"),
+      h("p", { class: "muted" }, "作成すると6文字の部屋コードが発行されます。友だちにコードを伝えると入れます。")),
+    err);
+
+  // 管理者・オーナーが追加した公式の部屋を、固定の公式部屋のあとに並べる
+  const u1 = onSnapshot(query(collection(db, "officialRooms"), orderBy("createdAt", "asc")), (snap) => {
+    officialBox.replaceChildren(...OFFICIAL.map(roomItem), ...snap.docs.map((d) => roomItem({ code: d.id, ...d.data(snapOpt) })));
+  }, () => {});
+  // 自分が入ったことのある部屋（新しく入った順）
+  const u2 = onSnapshot(query(collection(db, "userRooms", uidOf(), "items"), orderBy("at", "desc")), (snap) => {
+    joinedBox.replaceChildren(...(snap.empty ? [h("p", { class: "muted" }, "まだ参加した部屋はありません。")] : snap.docs.map((d) => {
+      const r = d.data(snapOpt);
+      return h("div", { class: "room" },
+        h("a", { href: "#/chat/" + encodeURIComponent(d.id), style: "flex:1;min-width:0;overflow-wrap:anywhere;color:inherit;text-decoration:none" },
+          h("b", {}, r.name), h("small", {}, r.official ? "公式の部屋" : "部屋コード: " + d.id)),
+        r.official ? h("span", { class: "badge" }, "公式") : null,
+        h("button", { class: "ghost sm", onclick: () => deleteDoc(d.ref).catch((e) => notify("失敗しました: " + e.code)) }, "一覧から外す"));
+    })));
+  }, () => {});
+  cleanup = () => { u1(); u2(); };
+}
+
+/* ---------- オープンチャット：部屋 ---------- */
+async function roomPage(code) {
+  if (!user) { view.replaceChildren(h("h1", {}, "オープンチャット"), loginPrompt("チャット")); return; }
+  const fixed = OFFICIAL.find((r) => r.code === code);
+  let name = fixed?.name, official = !!fixed;
+  if (!fixed) {
+    try {
+      const od = await getDoc(doc(db, "officialRooms", code));   // 管理者が追加した公式の部屋
+      if (od.exists()) { name = od.data().name; official = true; }
+      else {
+        const d = await getDoc(doc(db, "rooms", code));
+        if (!d.exists()) { view.replaceChildren(h("p", {}, "部屋が見つかりません。"), h("a", { href: "#/chat" }, "← 戻る")); return; }
+        name = d.data().name;
+      }
+    } catch (e) { view.replaceChildren(h("p", { class: "err" }, "エラー: " + e.code)); return; }
+  }
+  // 入った部屋を「参加中のルーム」に記録する（本人だけが見られる）
+  setDoc(doc(db, "userRooms", uidOf(), "items", code), { code, name, official, at: serverTimestamp() }).catch(() => {});
+  const log = h("div", { class: "log", "aria-live": "polite" });
+  const input = h("input", { maxlength: String(MAX_LEN), placeholder: "メッセージを入力（Enterで送信）", "aria-label": "メッセージ" });
+  const inCount = withCounter(input);
+  const pick = imagePicker();
+  const copyBtn = h("button", { class: "ghost", onclick: async () => { await navigator.clipboard?.writeText(code); copyBtn.textContent = "コピーしました"; } }, "コピー");
+
+  // 返信先（「返信」を押したメッセージ）
+  let reply = null;
+  const replyBar = h("div", { class: "replybar", hidden: "" });
+  const showReply = () => {
+    if (!reply) { replyBar.hidden = true; return; }
+    replyBar.replaceChildren(
+      h("div", { style: "flex:1;min-width:0;overflow-wrap:anywhere" }, "返信先: ", h("b", {}, reply.name), "「" + excerpt(reply.text) + "」"),
+      h("button", { class: "ghost sm", onclick: () => { reply = null; showReply(); } }, "やめる"));
+    replyBar.hidden = false; input.focus();
+  };
+  const send = async () => {
+    const text = input.value.trim();
+    if (!text) return;
+    const bad = checkText(text);
+    if (bad) { notify(bad); return; }   // 入力は消さない
+    const rp = reply, dataUrl = pick.state.dataUrl;
+    input.value = ""; refreshCounter(input); reply = null; showReply();
+    try {
+      const msgRef = doc(collection(db, "rooms", code, "messages"));
+      const msg = { text, uid: user.uid, uname: uidOf(), name: myName(), createdAt: serverTimestamp(), ...(rp ? { replyTo: rp.id } : {}) };
+      const b = writeBatch(db);
+      if (dataUrl) {   // 画像のIDは、メッセージのIDと同じにする
+        msg.img = msgRef.id;
+        b.set(doc(db, "images", msgRef.id), { ownerId: user.uid, kind: "msg", parent: code, data: dataUrl, at: serverTimestamp() });
+        imgCache.set(msgRef.id, dataUrl);
+      }
+      b.set(msgRef, msg);
+      await b.commit();
+      pick.clear();
+    }
+    catch (e) { input.value = text; refreshCounter(input); reply = rp; showReply(); notify("送信に失敗しました: " + e.code); }
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) send(); });
+
+  view.replaceChildren(
+    h("a", { href: "#/chat" }, "← 部屋の一覧"),
+    h("h1", {}, name, official ? " " : "", official ? h("span", { class: "badge" }, "公式") : null),
+    official ? null : h("p", {}, h("span", { class: "muted" }, "部屋コード: "), h("span", { class: "codebox" }, code, copyBtn)),
+    log, replyBar, blocked() ? banBanner() : h("div", {}, h("div", { class: "row", style: "margin-top:8px" }, input, h("button", { onclick: send }, "送信")), inCount, pick.node));
+
+  const q = query(collection(db, "rooms", code, "messages"), orderBy("createdAt", "desc"), limit(100));
+  const lzRoom = lazy((snap) => {
+    const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    const byId = new Map(snap.docs.map((d) => [d.id, d.data(snapOpt)]));
+    log.replaceChildren(...snap.docs.slice().reverse().map((d) => {
+      const m = d.data(snapOpt);
+      const t = m.replyTo ? byId.get(m.replyTo) : null;
+      const jump = () => flash(document.getElementById("m-" + m.replyTo));
+      const quote = !m.replyTo ? null : t
+        ? h("div", { class: "quote", role: "button", tabindex: "0", onclick: jump, onkeydown: (e) => { if (e.key === "Enter") jump(); } },
+            h("b", {}, t.name), "「" + excerpt(t.text, 50) + "」")
+        : h("div", { class: "quote gone" }, "（表示範囲外のメッセージへの返信）");
+      return h("div", { class: "msg" + (m.uid === user.uid ? " mine" : ""), id: "m-" + d.id },
+        nameTag(m.uname, m.name, m.uid), h("time", {}, fmt(m.createdAt)),
+        h("span", { class: "mtools" },
+          blocked() ? null : h("button", { class: "ghost sm", onclick: () => { reply = { id: d.id, name: m.name, text: m.text }; showReply(); } }, "返信"),
+          isStaff() ? h("button", { class: "ghost sm", onclick: () => deleteMsg(d) }, "削除") : null),
+        quote,
+        h("div", { class: "body" }, m.text),
+        m.img ? imageNode(m.img) : null);
+    }));
+    if (nearBottom || snap.metadata.hasPendingWrites) log.scrollTop = log.scrollHeight;
+  });
+  const unsubRoom = onSnapshot(q, lzRoom, (e) => log.replaceChildren(h("p", { class: "err" }, "読み込みエラー: " + e.code)));
+  cleanup = () => { unsubRoom(); lzRoom.stop(); };
+}
+
+/* ---------- アカウント設定（表示名の変更・アカウント削除） ---------- */
+function accountPage() {
+  if (!user) { view.replaceChildren(h("h1", {}, "アカウント設定"), loginPrompt("アカウント設定")); return; }
+
+  // 表示名の変更
+  const msg = h("div", { class: "muted", role: "status" });
+  const nameIn = h("input", { maxlength: "20", "aria-label": "表示名", value: user.displayName || "" });
+  const save = async () => {
+    const name = nameIn.value.trim();
+    if (!name) { msg.className = "err"; msg.textContent = "表示名を入力してください。"; return; }
+    try {
+      await updateProfile(auth.currentUser, { displayName: name });
+      await setDoc(doc(db, "users", user.uid), { uname: uidOf(), name, updatedAt: serverTimestamp() }, { merge: true });
+      updateDoc(doc(db, "wallets", user.uid), { uname: uidOf(), name }).catch(() => {});
+      user = auth.currentUser; renderHeader();
+      msg.className = "muted"; msg.textContent = "表示名を変更しました。";
+    } catch (e) { msg.className = "err"; msg.textContent = "変更に失敗しました: " + (e.code || e.message); }
+  };
+  nameIn.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) save(); });
+
+  // アカウント削除（折りたたみの中に置き、うっかり押せないようにする）
+  const err = h("div", { class: "err", role: "alert" });
+  const pw = h("input", { type: "password", autocomplete: "current-password", placeholder: "パスワードを入力", "aria-label": "パスワード" });
+  const del = async () => {
+    if (!pw.value) { err.textContent = "確認のため、パスワードを入力してください。"; return; }
+    if (!(await askConfirm("アカウントを削除します。元に戻せません。よろしいですか？"))) return;
+    try {
+      const u = auth.currentUser;
+      await reauthenticateWithCredential(u, EmailAuthProvider.credential(u.email, pw.value)); // 本人確認
+      await deleteDoc(doc(db, "users", u.uid));  // プロフィールを削除
+      await deleteUser(u);                       // ログイン情報を削除
+      location.hash = "#/";
+      notify("アカウントを削除しました。");
+    } catch (e) {
+      err.textContent = ["auth/invalid-credential", "auth/wrong-password"].includes(e.code) ? "パスワードが違います。"
+        : e.code === "auth/too-many-requests" ? "試行回数が多すぎます。しばらく待ってからやり直してください。"
+        : "削除に失敗しました: " + (e.code || e.message);
+    }
+  };
+
+  // アイコン画像の設定
+  const iconMsg = h("div", { class: "muted", role: "status" });
+  const bigIcon = avatar(user.uid, myName()); bigIcon.classList.add("big");
+  const iconFile = h("input", { type: "file", accept: "image/*", hidden: "" });
+  const afterIcon = () => { renderHeader(); route(); };
+  iconFile.addEventListener("change", async () => {
+    const f = iconFile.files?.[0];
+    if (!f) return;
+    iconMsg.className = "muted"; iconMsg.textContent = "画像を小さくしています…";
+    try {
+      const data = await compressImage(f, { maxEdge: 128, maxChars: 30000, square: true, q: 0.85 });
+      await setDoc(doc(db, "icons", user.uid), { data, at: serverTimestamp() });
+      iconCache.set(user.uid, data); afterIcon();
+    } catch (e) { iconMsg.className = "err"; iconMsg.textContent = e.code ? "保存に失敗しました: " + e.code : (e.message || "失敗しました。"); }
+  });
+  // VIP（残高が1,000,000ptに達したら、無料で加入できる）
+  const vipRef = doc(db, "vips", user.uid);
+  let vipData = null;
+  const vipBody = h("div");
+  const renderVip = () => {
+    const bal = wallet ? wallet.balance : 0;
+    if (!vipData) {
+      vipBody.replaceChildren(...[
+        h("p", { class: "muted" }, "ポイントが " + fmtN(VIP_LINE) + "pt に達すると、無料でVIPに加入できます。（いまの残高: " + fmtN(bal) + "pt）"),
+        bal >= VIP_LINE ? h("button", { onclick: () => setDoc(vipRef, { uname: uidOf(), show: true, at: serverTimestamp() }).catch((e) => notify("加入できませんでした: " + e.code)) }, "VIPに無料で加入する") : null].filter(Boolean));
+    } else {
+      const cb = h("input", { type: "checkbox" });
+      cb.checked = vipData.show === true;
+      cb.addEventListener("change", () => updateDoc(vipRef, { show: cb.checked }).catch((e) => notify("失敗しました: " + e.code)));
+      vipBody.replaceChildren(h("p", {}, "あなたは、VIPです。"), h("label", { class: "chk" }, cb, " 書き込みなどの名前のとなりに「VIP」バッジを表示する"));
+    }
+  };
+  const unsubVip = onSnapshot(vipRef, (d) => { vipData = d.exists() ? d.data() : null; renderVip(); }, () => {});
+  marketHook = renderVip;
+  cleanup = () => { unsubVip(); };
+  const vipBox = h("div", { class: "box" }, h("b", {}, "VIP"), vipBody);
+  const iconBox = h("div", { class: "box" }, h("b", {}, "アイコン"),
+    h("div", { class: "row", style: "align-items:center;flex-wrap:wrap" }, bigIcon,
+      h("button", { type: "button", onclick: () => iconFile.click() }, "画像を選ぶ"),
+      h("button", { type: "button", class: "ghost", onclick: async () => {
+        try { await deleteDoc(doc(db, "icons", user.uid)); iconCache.set(user.uid, null); afterIcon(); }
+        catch (e) { notify("失敗しました: " + e.code); }
+      } }, "アイコンを消す"), iconFile),
+    iconMsg, h("p", { class: "muted" }, "選んだ画像は、正方形に切り取られて、小さく保存されます。"));
+
+  // オーナー設定の確認（ユーザーIDが syuryo のアカウント、またはオーナーだけに表示）
+  const diag = (uidOf() === "syuryo" || me.owner) ? h("div", { class: "box" }, h("b", {}, "オーナー設定の確認"),
+    h("div", { class: "muted" }, "あなたのUID（Firebaseコンソールの config/owner の uid には、これと同じ値を入れます）"),
+    h("div", { class: "codebox", style: "letter-spacing:0;font-size:13px;overflow-wrap:anywhere;display:block" }, user.uid),
+    h("div", { role: "status" },
+      ownerState === "loading" ? "確認中…"
+      : ownerState === "error" ? "✗ config/owner を読めません。ルールが公開されていない可能性があります。"
+      : ownerState === "missing" ? "✗ オーナーがまだ登録されていません。ユーザーIDが syuryo のアカウントでログインすると、自動で登録されます。"
+      : !OWNER.uid ? "✗ config/owner に uid の項目がありません。"
+      : OWNER.uid === user.uid ? "✓ オーナーとして認識されています。"
+      : "✗ すでに別のアカウント（UID: " + OWNER.uid + "）がオーナーとして登録されています。"))
+    : null;
+  view.replaceChildren(
+    h("h1", {}, "アカウント設定"),
+    h("div", { class: "box" }, h("b", {}, "プロフィール"),
+      h("div", { class: "muted" }, "ユーザーID: @" + uidOf() + "（変更できません）"),
+      h("label", {}, "表示名", nameIn),
+      h("button", { onclick: save }, "保存"), msg,
+      h("p", { class: "muted" }, "変更した名前は、これからの書き込みに使われます。過去の書き込みの名前は変わりません。")),
+    vipBox,
+    iconBox,
+    ...(diag ? [diag] : []),
+    h("details", { class: "box warn" }, h("summary", {}, "アカウントを削除する"),
+      me.owner
+        ? h("p", { class: "muted" }, "オーナーのアカウントは、同じIDを他の人に取られてオーナー権限を乗っ取られるのを防ぐため、削除できません。")
+        : [h("p", {}, "削除すると、ログインできなくなります。これまでの書き込み（スレッド・レス・チャット）は消えずに残ります。この操作は元に戻せません。"),
+           pw, h("button", { class: "danger", onclick: del }, "アカウントを削除する"), err]));
+}
+
+/* ---------- DM（ダイレクトメッセージ） ---------- */
+const dmPair = (a, b) => [a, b].sort().join(":");
+const ms = (t) => t?.toMillis?.() ?? 0;
+const dmUnread = (d) => !!d.lastBy && d.lastBy !== uidOf() && ms(d.lastAt) > ms(d.seen?.[uidOf()]);
+function updateDmNav() {
+  const n = $("#navD");
+  n.hidden = !user;
+  const c = user ? dmDocs.filter(dmUnread).length : 0;
+  n.textContent = c ? "DM (" + c + ")" : "DM";
+}
+// ユーザーIDから表示名を調べる（相手が存在するかの確認にも使う）
+const nameCache = new Map();
+async function lookupUser(uname) {
+  if (nameCache.has(uname)) return nameCache.get(uname);
+  const s = await getDocs(query(collection(db, "users"), where("uname", "==", uname), limit(1)));
+  const name = s.empty ? null : s.docs[0].data().name;
+  if (name) nameCache.set(uname, name);
+  return name;
+}
+
+function dmInbox() {
+  if (!user) { view.replaceChildren(h("h1", {}, "DM"), loginPrompt("DM")); return; }
+  const err = h("div", { class: "err", role: "alert" });
+  const idIn = h("input", { placeholder: "相手のユーザーID", maxlength: "21", "aria-label": "相手のユーザーID" });
+  const list = h("div", { class: "rooms" });
+  const start = async () => {
+    const id = idIn.value.trim().toLowerCase().replace(/^@/, "");
+    if (!/^[a-z0-9_]{3,20}$/.test(id)) { err.textContent = "ユーザーIDは半角英数字と _ で3〜20文字です。"; return; }
+    if (id === uidOf()) { err.textContent = "自分にはDMできません。"; return; }
+    try {
+      if (!(await lookupUser(id))) { err.textContent = "そのユーザーIDの人は見つかりません。"; return; }
+      location.hash = "#/dm/" + id;
+    } catch (e) { err.textContent = "エラー: " + e.code; }
+  };
+  idIn.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) start(); });
+  const render = () => {
+    const rows = dmDocs.slice().sort((a, b) => ms(b.lastAt) - ms(a.lastAt)).map((d) => {
+      const other = d.members.find((m) => m !== uidOf()) || "?";
+      const title = h("b", {}, (nameCache.get(other) ? nameCache.get(other) + " " : "") + "@" + other);
+      if (!nameCache.has(other)) lookupUser(other).then((n) => { if (n) title.textContent = n + " @" + other; }).catch(() => {});
+      return h("a", { class: "room", href: "#/dm/" + other },
+        h("div", { style: "flex:1;min-width:0;overflow-wrap:anywhere" }, title, h("small", {}, (d.lastBy === uidOf() ? "あなた: " : "") + d.lastText)),
+        dmUnread(d) ? h("span", { class: "tag" }, "未読") : null, h("span", { class: "muted" }, fmt(d.lastAt)));
+    });
+    list.replaceChildren(...(rows.length ? rows : [h("p", { class: "muted" }, "まだDMはありません。")]));
+  };
+  view.replaceChildren(h("h1", {}, "DM"),
+    h("div", { class: "box" }, h("b", {}, "ユーザーIDでDMを始める"), h("div", { class: "row" }, idIn, h("button", { onclick: start }, "開く")), err,
+      h("p", { class: "muted" }, "書き込みやチャットの「@ユーザーID」を押しても、DMを始められます。DMは、2人以外は読めません（管理者も読めません）。")),
+    list);
+  dmHook = render; render();
+}
+
+async function dmPage(other) {
+  if (!user) { view.replaceChildren(h("h1", {}, "DM"), loginPrompt("DM")); return; }
+  const tok = routeTok, meId = uidOf();
+  const back = h("a", { href: "#/dm" }, "← DM一覧");
+  if (other === meId) { view.replaceChildren(back, h("p", {}, "自分にはDMできません。")); return; }
+  let name;
+  try { name = await lookupUser(other); } catch (e) { view.replaceChildren(back, h("p", { class: "err" }, "エラー: " + e.code)); return; }
+  if (tok !== routeTok) return;   // 読み込み中に別の画面へ移動した
+  if (!name) { view.replaceChildren(back, h("p", {}, "そのユーザーは見つかりません。")); return; }
+
+  const dmRef = doc(db, "dms", dmPair(meId, other));
+  const log = h("div", { class: "log", "aria-live": "polite" });
+  const input = h("input", { maxlength: String(MAX_LEN), placeholder: "メッセージを入力（Enterで送信）", "aria-label": "メッセージ" });
+  const inCount = withCounter(input);
+  const send = async () => {
+    const text = input.value.trim();
+    if (!text) return;
+    const bad = checkText(text);
+    if (bad) { notify(bad); return; }   // 入力は消さない
+    input.value = ""; refreshCounter(input);
+    try {
+      const b = writeBatch(db);
+      b.set(doc(collection(dmRef, "messages")), { text, uname: meId, name: myName(), createdAt: serverTimestamp() });
+      b.set(dmRef, { members: [meId, other].sort(), lastText: excerpt(text, 60), lastAt: serverTimestamp(), lastBy: meId, seen: { [meId]: serverTimestamp() } }, { merge: true });
+      await b.commit();
+    } catch (e) { input.value = text; refreshCounter(input); notify("送信に失敗しました: " + e.code); }
+  };
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) send(); });
+
+  view.replaceChildren(back, h("h1", {}, name + " ", h("span", { class: "uid" }, "@" + other), roleTag(other)),
+    log, blocked() ? banBanner() : h("div", {}, h("div", { class: "row", style: "margin-top:8px" }, input, h("button", { onclick: send }, "送信")), inCount));
+
+  let marked = "";
+  const lzDm = lazy((snap) => {
+    const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
+    log.replaceChildren(...(snap.empty ? [h("p", { class: "muted" }, "まだメッセージはありません。最初のメッセージを送ってみましょう。")] : []),
+      ...snap.docs.slice().reverse().map((d) => {
+        const m = d.data(snapOpt);
+        return h("div", { class: "msg" + (m.uname === meId ? " mine" : "") },
+          h("span", { class: "nm" }, m.name), h("time", {}, fmt(m.createdAt)),
+          m.uname === meId ? h("span", { class: "mtools" }, h("button", { class: "ghost sm", onclick: () => deleteDoc(d.ref).catch((e) => notify("削除に失敗しました: " + e.code)) }, "削除")) : null,
+          h("div", { class: "body" }, m.text));
+      }));
+    if (nearBottom || snap.metadata.hasPendingWrites) log.scrollTop = log.scrollHeight;
+    // 相手のメッセージを開いたら既読にする
+    const newest = snap.docs[0];
+    if (newest && !snap.metadata.fromCache && newest.data().uname !== meId && newest.id !== marked) {
+      marked = newest.id;
+      updateDoc(dmRef, { ["seen." + meId]: serverTimestamp() }).catch(() => {});
+    }
+  });
+  const unsubDm = onSnapshot(query(collection(dmRef, "messages"), orderBy("createdAt", "desc"), limit(100)), lzDm, (e) => log.replaceChildren(h("p", { class: "err" }, "読み込みエラー: " + e.code)));
+  cleanup = () => { unsubDm(); lzDm.stop(); };
+}
+
+/* ---------- フレンド（申請 → 承認） ---------- */
+const friendOther = (d) => d.members.find((m) => m !== uidOf()) || "?";
+const incomingReq = (d) => d.status === "pending" && d.requester !== uidOf();
+function updateFriendNav() {
+  const n = $("#navF");
+  n.hidden = !user;
+  const c = user ? friendDocs.filter(incomingReq).length : 0;
+  n.textContent = c ? "フレンド (" + c + ")" : "フレンド";
+}
+function friendsPage() {
+  if (!user) { view.replaceChildren(h("h1", {}, "フレンド"), loginPrompt("フレンド")); return; }
+  const err = h("div", { class: "err", role: "alert" });
+  const idIn = h("input", { placeholder: "相手のユーザーID", maxlength: "21", "aria-label": "相手のユーザーID" });
+  const listBox = h("div");
+  const run = (fn) => async () => {
+    try { await fn(); err.textContent = ""; }
+    catch (e) { err.textContent = e.code === "permission-denied" ? "申請できませんでした（すでに申請済み、または現在は申請できません）。" : "失敗しました: " + (e.code || e.message); }
+  };
+  const add = run(async () => {
+    const id = idIn.value.trim().toLowerCase().replace(/^@/, "");
+    if (!/^[a-z0-9_]{3,20}$/.test(id)) throw { message: "ユーザーIDは半角英数字と _ で3〜20文字です。" };
+    if (id === uidOf()) throw { message: "自分はフレンドに追加できません。" };
+    if (blocked()) throw { message: "現在、申請できません。" };
+    const pair = dmPair(uidOf(), id);
+    const ex = friendDocs.find((d) => d.id === pair);
+    if (ex) {
+      if (ex.status === "accepted") throw { message: "すでにフレンドです。" };
+      if (ex.requester === uidOf()) throw { message: "すでに申請中です。相手の承認を待ってください。" };
+      await updateDoc(doc(db, "friends", pair), { status: "accepted" });   // 相手からの申請が来ているので、そのまま承認
+      idIn.value = ""; return;
+    }
+    if (!(await lookupUser(id))) throw { message: "そのユーザーIDの人は見つかりません。" };
+    await setDoc(doc(db, "friends", pair), { members: [uidOf(), id].sort(), requester: uidOf(), status: "pending", at: serverTimestamp() });
+    idIn.value = "";
+  });
+  idIn.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) add(); });
+
+  const who = (other) => {
+    const t = h("b", {}, (nameCache.get(other) ? nameCache.get(other) + " " : "") + "@" + other);
+    if (!nameCache.has(other)) lookupUser(other).then((n) => { if (n) t.textContent = n + " @" + other; }).catch(() => {});
+    return [t, roleTag(other)];
+  };
+  const row = (d, ...acts) => h("div", { class: "urow" }, h("div", { class: "who2" }, who(friendOther(d))), acts);
+  const del = (d, msg) => run(async () => { if (msg && !(await askConfirm(msg))) return; await deleteDoc(doc(db, "friends", d.id)); });
+
+  const render = () => {
+    const inc = friendDocs.filter(incomingReq);
+    const out = friendDocs.filter((d) => d.status === "pending" && d.requester === uidOf());
+    const fr = friendDocs.filter((d) => d.status === "accepted");
+    const sec = (title, rows, empty) => [h("h2", {}, title), ...(rows.length ? rows : [h("p", { class: "muted" }, empty)])];
+    listBox.replaceChildren(
+      ...sec("届いている申請（" + inc.length + "）", inc.map((d) => row(d,
+        h("button", { class: "sm", onclick: run(() => updateDoc(doc(db, "friends", d.id), { status: "accepted" })) }, "承認"),
+        h("button", { class: "ghost sm", onclick: del(d) }, "拒否"))), "届いている申請はありません。"),
+      ...sec("フレンド（" + fr.length + "）", fr.map((d) => row(d,
+        h("a", { href: "#/dm/" + friendOther(d) }, "DM"),
+        h("button", { class: "ghost sm", onclick: del(d, "フレンドを解除します。よろしいですか？") }, "解除"))), "まだフレンドがいません。"),
+      ...sec("送った申請（" + out.length + "）", out.map((d) => row(d,
+        h("button", { class: "ghost sm", onclick: del(d) }, "取り消し"))), "送った申請はありません。"));
+  };
+  view.replaceChildren(h("h1", {}, "フレンド"),
+    h("div", { class: "box" }, h("b", {}, "ユーザーIDでフレンド申請"), h("div", { class: "row" }, idIn, h("button", { onclick: add }, "申請する")), err,
+      h("p", { class: "muted" }, "相手が承認するとフレンドになります。")),
+    listBox);
+  friendHook = render; render();
+}
+
+/* ---------- ポイント ---------- */
+function fmtN(n) { return Number(n).toLocaleString("ja-JP"); }
+const jstDay = (ms) => Math.floor((ms + 9 * 3600 * 1000) / 86400000);   // 日本時間の日付番号（0時で切り替わる）
+// 財布を監視する。なければ作って+50pt、1日1回のログインボーナス+10pt
+function watchWallet(u) {
+  const ref = doc(db, "wallets", u.uid);
+  let profBusy = false;
+  return onSnapshot(ref, (d) => {
+    if (!d.exists()) {
+      wallet = null; renderHeader();
+      if (!walletMaking && !d.metadata.fromCache) {
+        walletMaking = true;
+        setDoc(ref, { balance: 50, lastClaimAt: serverTimestamp(), uname: uidOf(), name: myName() })
+          .then(() => notify("はじめてのボーナス +50pt をもらいました！", true))
+          .catch((e) => console.warn("wallet:", e.code))
+          .finally(() => { walletMaking = false; });
+      }
+      return;
+    }
+    wallet = d.data(snapOpt); renderHeader(); marketHook?.();
+    // ランキングに出す名前を、財布に書いておく（ID は本人確認済みの値）
+    if (!d.metadata.hasPendingWrites && !profBusy && (wallet.uname !== uidOf() || wallet.name !== myName())) {
+      profBusy = true;
+      updateDoc(ref, { uname: uidOf(), name: myName() }).catch(() => {}).finally(() => { profBusy = false; });
+    }
+    const last = wallet.lastClaimAt?.toMillis?.() ?? 0;
+    if (!d.metadata.hasPendingWrites && !claimBusy && jstDay(Date.now()) > jstDay(last)) {
+      claimBusy = true;
+      updateDoc(ref, { balance: increment(10), lastClaimAt: serverTimestamp() })
+        .then(() => notify("ログインボーナス +10pt をもらいました！", true))
+        .catch((e) => console.warn("bonus:", e.code))
+        .finally(() => { claimBusy = false; });
+    }
+  }, (e) => console.warn("wallet:", e.code));
+}
+
+/* ---------- ゲーム（カジノ・株・ランキング） ---------- */
+// 勝ち負けと株価の計算は、Firestoreのルールと「同じ式」を使っている。最終的な判定はルールが行う。
+const G = (() => {
+  function mix(x) { return (x * x + 12345n) % 2147483647n; }
+  function sd(sec, nano) { return (sec * 1000000n + ((nano) / (1000n))) % 2147483647n; }
+  function rn(s, k, n) { return mix(mix(s + 7919n * (k + 1n)) + 104729n * (k + 1n)) % n; }
+
+  function payChohan(s, a, amt) { return ((rn(s, 0n, 6n) + rn(s, 1n, 6n)) % 2n == a) ? ((amt * 19n) / (10n)) : 0n; }
+
+  function rpsRes(d, amt) { return d == 1n ? ((amt * 185n) / (100n)) : (d == 0n ? amt : 0n); }
+  function payRps(s, a, amt) { return rpsRes((rn(s, 0n, 3n) - a + 3n) % 3n, amt); }
+
+  function slotRes(x, y, z, amt) { return (x == y && y == z) ? amt * 35n : ((x == y || y == z || x == z) ? ((amt * 21n) / (10n)) : 0n); }
+  function paySlot(s, amt) { return slotRes(rn(s, 0n, 10n), rn(s, 1n, 10n), rn(s, 2n, 10n), amt); }
+
+  function ecardRes(sp, a, b, amt) { return a == 0n ? (b == 0n ? (sp ? 0n : ((amt * 118n) / (100n))) : (sp ? ((amt * 118n) / (100n)) : 0n)) : ((b == 0n && sp) ? ((amt * 47n) / (10n)) : 0n); }
+  function payEcard(s, a, b, amt) { return ecardRes(rn(s, 0n, 5n) == 0n, a, b, amt); }
+
+  function hanaRes(p, d, amt) { return p > d ? ((amt * 21n) / (10n)) : 0n; }
+  function payHana(s, amt) { return hanaRes((rn(s, 0n, 10n) + rn(s, 1n, 10n) + 2n) % 10n, (rn(s, 2n, 10n) + rn(s, 3n, 10n) + 2n) % 10n, amt); }
+
+  function val(c) { return c > 10n ? 10n : c; }
+  function ace(c) { return c == 1n ? 1n : 0n; }
+  function bjBest(h, a) { return (a > 0n && h + 10n <= 21n) ? h + 10n : h; }
+  function bjTot(n, c0, c1, c2, c3) { return bjBest(val(c0) + val(c1) + (n > 2n ? val(c2) : 0n) + (n > 3n ? val(c3) : 0n), ace(c0) + ace(c1) + (n > 2n ? ace(c2) : 0n) + (n > 3n ? ace(c3) : 0n)); }
+  function bjEnc(lim, t2, t3, t4) { return (t2 == 21n ? 100n : 0n) + (t2 >= lim ? t2 : (t3 >= lim ? t3 : t4)); }
+  function bjFinal(lim, c0, c1, c2, c3) { return bjEnc(lim, bjTot(2n, c0, c1, c2, c3), bjTot(3n, c0, c1, c2, c3), bjTot(4n, c0, c1, c2, c3)); }
+  function bjRes(pe, de, amt) { return pe >= 100n ? (de >= 100n ? amt : ((amt * 25n) / (10n))) : (de >= 100n ? 0n : (pe % 100n > 21n ? 0n : (de % 100n > 21n ? amt * 2n : (pe % 100n > de % 100n ? amt * 2n : (pe % 100n == de % 100n ? amt : 0n))))); }
+  function payBj(s, lim, amt) { return bjRes(bjFinal(lim, rn(s, 0n, 13n) + 1n, rn(s, 1n, 13n) + 1n, rn(s, 2n, 13n) + 1n, rn(s, 3n, 13n) + 1n), bjFinal(17n, rn(s, 4n, 13n) + 1n, rn(s, 5n, 13n) + 1n, rn(s, 6n, 13n) + 1n, rn(s, 7n, 13n) + 1n), amt); }
+
+  function payout(g, a, b, amt, s) { return g == 'chohan' ? payChohan(s, a, amt) : (g == 'rps' ? payRps(s, a, amt) : (g == 'slot' ? paySlot(s, amt) : (g == 'ecard' ? payEcard(s, a, b, amt) : (g == 'hana' ? payHana(s, amt) : (g == 'bj' ? payBj(s, a, amt) : 0n))))); }
+
+  function mag(s) { return 100n + rn(s, 0n, 101n); }
+  function fac(s) { return rn(s, 1n, 2n) == 1n ? 10000n + mag(s) : 10000n - mag(s); }
+  function clampP(x) { return x < 100n ? 100n : (x > 100000000n ? 100000000n : x); }
+  function nextPrice(p, sec, nano) { return clampP(((p * fac(sd(sec, nano))) / (10000n))); }
+
+  return { sd, rn, payout, nextPrice };
+})();
+const BI = (x) => BigInt(x);
+const seedOf = (ts) => G.sd(BI(ts.seconds), BI(ts.nanoseconds));
+const RN = (s, k, n) => Number(G.rn(s, BI(k), BI(n)));
+const payoutOf = (game, a, b, amount, ts) => Number(G.payout(game, BI(a), BI(b), BI(amount), seedOf(ts)));
+const MAX_BET = 100000;        // 掛け金の上限
+const VIP_LINE = 1000000;      // VIPに加入できるポイント
+const TICK_MS = 5 * 60 * 1000; // 株価が動く間隔（ルールの duration.value(5, 'm') と同じ）
+
+function gameTabs(active) {
+  const t = (key, href, label) => h("a", { href, class: active === key ? "on" : "" }, label);
+  return h("div", { class: "mtabs" }, t("casino", "#/game", "カジノ"), t("stock", "#/game/stock", "株"), t("rank", "#/game/rank", "ランキング"));
+}
+function gamePage(arg) {
+  if (!user) { view.replaceChildren(h("h1", {}, "ゲーム"), loginPrompt("ゲーム")); return; }
+  if (arg === "stock") return stockPage();
+  if (arg === "rank") return rankPage();
+  casinoPage();
+}
+
+/* ----- カジノ ----- */
+const DICE = ["⚀", "⚁", "⚂", "⚃", "⚄", "⚅"];
+const HAND_ICON = ["✊ グー", "✌️ チョキ", "✋ パー"];
+const REEL = ["7️⃣", "🔔", "🍉", "🍒", "🍇", "⭐", "💎", "🎁", "🍀", "🔶"];
+const FLOWER = ["松", "梅", "桜", "藤", "菖蒲", "牡丹", "萩", "芒", "菊", "紅葉"];
+const RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"];
+const SUITS = ["♠", "♥", "♦", "♣"];
+const gcard = (rank, suit) => h("span", { class: "gcard" + (suit === 1 || suit === 2 ? " red" : "") }, RANKS[rank - 1] + SUITS[suit]);
+
+const GAME_DEFS = [
+  { id: "chohan", name: "丁半", a0: 0, note: "サイコロ2つの合計が、偶数なら「丁」、奇数なら「半」。当たると 1.9倍。",
+    opts: [{ key: "a", label: "予想", base: 0, values: ["丁（偶数）", "半（奇数）"] }] },
+  { id: "rps", name: "じゃんけん", a0: 0, note: "コンピューターと1回勝負。勝つと 1.85倍。あいこは、掛け金が戻ります。",
+    opts: [{ key: "a", label: "出す手", base: 0, values: HAND_ICON }] },
+  { id: "slot", name: "パチスロ", a0: 0, note: "3つのリールが回ります。3つそろうと 35倍、2つそろうと 2.1倍。", opts: [] },
+  { id: "ecard", name: "Eカード", a0: 0, note: "1回勝負。皇帝側は勝つと 1.18倍、奴隷側は勝つと 4.7倍。相手は、5回に1回の割合で、特別なカードを出します。",
+    opts: [{ key: "a", label: "陣営", base: 0, values: ["皇帝側", "奴隷側"] },
+           { key: "b", label: "出すカード", base: 0, values: ["特別なカード（皇帝／奴隷）", "市民"] }] },
+  { id: "hana", name: "花札", a0: 0, note: "おいちょかぶ。札2枚の数の合計の「一の位」が大きいほうが勝ち（同点は親の勝ち）。勝つと 2.1倍。", opts: [] },
+  { id: "bj", name: "ブラックジャック", a0: 16, note: "「いくつ以上になったら止めるか」を先に決める、おまかせ方式。ディーラーは17以上で止まります。勝つと 2倍、ブラックジャックは 2.5倍。",
+    opts: [{ key: "a", label: "止める数", base: 12, values: ["12", "13", "14", "15", "16", "17", "18", "19", "20"] }] },
+];
+
+function bjHand(s, base, lim) {
+  const cards = []; let best = 0;
+  for (let i = 0; i < 4; i++) {
+    cards.push({ r: RN(s, base + i, 13) + 1, su: RN(s, 20 + base + i, 4) });
+    if (cards.length >= 2) {
+      const hard = cards.reduce((t, c) => t + Math.min(c.r, 10), 0), aces = cards.filter((c) => c.r === 1).length;
+      best = aces > 0 && hard + 10 <= 21 ? hard + 10 : hard;
+      if (best >= lim) break;
+    }
+  }
+  return { cards, best, nat: cards.length === 2 && best === 21 };
+}
+const RESULT_VIEW = {
+  chohan: (s, a) => {
+    const d1 = RN(s, 0, 6), d2 = RN(s, 1, 6), sum = d1 + d2 + 2;
+    return [h("div", {}, "サイコロ  ", DICE[d1], " ", DICE[d2], "  合計 " + sum + " → ", h("b", {}, sum % 2 === 0 ? "丁" : "半")), h("div", { class: "muted" }, "あなたの予想: " + (a === 0 ? "丁" : "半"))];
+  },
+  rps: (s, a) => [h("div", {}, "あなた ", h("b", {}, HAND_ICON[a]), "   vs   コンピューター ", h("b", {}, HAND_ICON[RN(s, 0, 3)]))],
+  slot: (s) => [h("div", { class: "reels" }, [0, 1, 2].map((k) => h("span", { class: "reel" }, REEL[RN(s, k, 10)])))],
+  ecard: (s, a, b) => {
+    const sp = RN(s, 0, 5) === 0;
+    const mine = b === 0 ? (a === 0 ? "皇帝" : "奴隷") : "市民";
+    const opp = sp ? (a === 0 ? "奴隷" : "皇帝") : "市民";
+    return [h("div", {}, "あなた ", h("b", {}, mine), "   vs   相手 ", h("b", {}, opp))];
+  },
+  hana: (s) => {
+    const c = [0, 1, 2, 3].map((k) => RN(s, k, 10));
+    const card = (r, k) => h("span", { class: "gcard hana" }, FLOWER[r] + (r + 1));
+    const pv = (c[0] + c[1] + 2) % 10, dv = (c[2] + c[3] + 2) % 10;
+    return [h("div", {}, "あなた ", card(c[0]), card(c[1]), " → ", h("b", {}, pv + "")), h("div", {}, "親　　 ", card(c[2]), card(c[3]), " → ", h("b", {}, dv + ""))];
+  },
+  bj: (s, a) => {
+    const p = bjHand(s, 0, a), d = bjHand(s, 4, 17);
+    const row = (who, x) => h("div", {}, who, x.cards.map((c) => gcard(c.r, c.su)), " → ", h("b", {}, x.best > 21 ? x.best + "（バースト）" : x.nat ? "ブラックジャック" : x.best + ""));
+    return [row("あなた　　", p), row("ディーラー", d)];
+  },
+};
+
+async function settleBet(ref, amount, pay) {
+  const b = writeBatch(db);
+  b.update(ref, { settled: true });
+  b.update(doc(db, "wallets", user.uid), { balance: increment(pay), lastSettle: ref.id, wins: increment(pay > amount ? 1 : 0) });
+  await b.commit();
+}
+// 前回、精算できなかった勝ち分があれば、受け取る
+async function settleOld() {
+  const s = await getDocs(query(collection(db, "bets"), where("uid", "==", user.uid), where("settled", "==", false), limit(20)));
+  let got = 0;
+  for (const d of s.docs) {
+    const x = d.data(), pay = payoutOf(x.game, x.a, x.b, x.amount, x.at);
+    if (pay > 0) { await settleBet(d.ref, x.amount, pay); got += pay; } else await updateDoc(d.ref, { settled: true });
+  }
+  if (got > 0) notify("前回、受け取れなかった勝ち分 " + fmtN(got) + "pt を受け取りました。", true);
+}
+
+function casinoPage() {
+  let gid = "chohan", busy = false;
+  const sel = { a: 0, b: 0 };
+  const bal = h("b", {});
+  marketHook = () => { bal.textContent = wallet ? fmtN(wallet.balance) + "pt" : "…"; };
+  marketHook();
+  const amt = h("input", { type: "number", min: "1", max: String(MAX_BET), step: "1", value: "100", "aria-label": "掛け金" });
+  const tabs = h("div", { class: "mtabs" });
+  const info = h("div", { class: "box" });
+  const result = h("div", { class: "box result", "aria-live": "polite" }, h("span", { class: "muted" }, "ゲームを選んで、掛け金を決めて、勝負しましょう。"));
+  const go = h("button", { onclick: () => play() }, "勝負！");
+
+  function chooseGame(id) {
+    gid = id; const def = GAME_DEFS.find((g) => g.id === id);
+    sel.a = def.a0; sel.b = 0; renderGame();
+  }
+  function renderGame() {
+    const def = GAME_DEFS.find((g) => g.id === gid);
+    tabs.replaceChildren(...GAME_DEFS.map((g) => h("button", { type: "button", class: "seg" + (g.id === gid ? " on" : ""), onclick: () => chooseGame(g.id) }, g.name)));
+    info.replaceChildren(h("b", {}, def.name), h("p", { class: "muted" }, def.note),
+      ...def.opts.map((o) => h("div", { class: "optrow" }, h("b", {}, o.label),
+        o.values.map((v, i) => h("button", { type: "button", class: "seg" + (sel[o.key] === o.base + i ? " on" : ""), onclick: () => { sel[o.key] = o.base + i; renderGame(); } }, v)))));
+  }
+  async function play() {
+    if (busy) return;
+    const amount = Number(amt.value);
+    if (blocked()) { notify("現在、ゲームはできません。"); return; }
+    if (!wallet) { notify("ポイントの準備中です。"); return; }
+    if (!Number.isInteger(amount) || amount < 1 || amount > MAX_BET) { notify("掛け金は、1〜" + fmtN(MAX_BET) + "の整数にしてください。"); return; }
+    if (wallet.balance < amount) { notify("ポイントが足りません。"); return; }
+    busy = true; go.disabled = true;
+    result.replaceChildren(h("span", { class: "muted" }, "勝負中…"));
+    const game = gid, a = sel.a, b = sel.b;
+    try {
+      const ref = doc(collection(db, "bets"));
+      const batch = writeBatch(db);
+      batch.set(ref, { uid: user.uid, game, a, b, amount, at: serverTimestamp(), settled: false });
+      batch.update(doc(db, "wallets", user.uid), { balance: increment(-amount), lastBet: ref.id, lastBetAt: serverTimestamp() });
+      await batch.commit();                      // 掛け金を払う（この時刻で、結果が決まる）
+      const at = (await getDoc(ref)).data().at;   // サーバーが決めた時刻
+      const pay = payoutOf(game, a, b, amount, at);
+      const net = pay - amount, s = seedOf(at);
+      result.replaceChildren(h("div", { class: "gres" }, RESULT_VIEW[game](s, a, b)),
+        h("div", { class: "verdict " + (net > 0 ? "win" : net === 0 ? "draw" : "lose") },
+          net > 0 ? "勝ち！ +" + fmtN(net) + "pt" : net === 0 ? "引き分け（掛け金が戻ります）" : "負け… -" + fmtN(-net) + "pt"));
+      if (pay > 0) await settleBet(ref, amount, pay); else await updateDoc(ref, { settled: true }).catch(() => {});
+    } catch (e) {
+      result.replaceChildren(h("span", { class: "err" }, "エラー: " + (e.code || e.message) + "（勝った分は、ページを開き直すと、自動で受け取ります）"));
+    } finally { busy = false; setTimeout(() => { go.disabled = false; }, 3000); }
+  }
+
+  const quick = [100, 1000, 10000, MAX_BET].map((v) => h("button", { type: "button", class: "ghost sm", onclick: () => { amt.value = String(v); } }, fmtN(v)));
+  quick.push(h("button", { type: "button", class: "ghost sm", onclick: () => { amt.value = String(Math.max(1, Math.min(MAX_BET, wallet ? wallet.balance : 1))); } }, "上限まで"));
+  view.replaceChildren(h("h1", {}, "ゲーム"), gameTabs("casino"),
+    h("div", { class: "box" }, h("div", {}, "ポイント残高: ", bal, "　　掛け金の上限: ", fmtN(MAX_BET) + "pt")),
+    tabs, info,
+    blocked() ? banBanner() : h("div", { class: "box" }, h("label", {}, "掛け金（pt）", amt), h("div", { class: "optrow" }, quick), go),
+    result,
+    h("p", { class: "muted" }, "勝ち負けは、サーバーが決める時刻から計算されます。どのゲームも、長く遊ぶとポイントは少しずつ減るように作られています。遊びすぎに注意してください。"));
+  renderGame();
+  settleOld().catch(() => {});
+}
+
+/* ----- ランキング ----- */
+function rankPage() {
+  let mode = "rich";
+  const list = h("div", { class: "rooms" });
+  const tabs = h("div", { class: "mtabs" });
+  async function load() {
+    tabs.replaceChildren(...[["rich", "金持ちランキング"], ["wins", "勝利数ランキング"]].map(([k, label]) =>
+      h("button", { type: "button", class: "seg" + (mode === k ? " on" : ""), onclick: () => { mode = k; load(); } }, label)),
+      h("button", { type: "button", class: "ghost sm", onclick: () => load() }, "更新"));
+    list.replaceChildren(h("p", { class: "muted" }, "読み込み中…"));
+    try {
+      const s = await getDocs(query(collection(db, "wallets"), orderBy(mode === "rich" ? "balance" : "wins", "desc"), limit(20)));
+      list.replaceChildren(...(s.empty ? [h("p", { class: "muted" }, "まだ記録がありません。")] : s.docs.map((d, i) => {
+        const w = d.data();
+        return h("div", { class: "room" }, h("span", { class: "rank" }, String(i + 1)),
+          h("div", { style: "flex:1;min-width:0;overflow-wrap:anywhere" }, nameTag(w.uname, w.name, d.id)),
+          h("span", { class: "price" }, mode === "rich" ? fmtN(w.balance) + "pt" : fmtN(w.wins) + "勝"));
+      })));
+    } catch (e) { list.replaceChildren(h("p", { class: "err" }, "読み込みエラー: " + e.code)); }
+  }
+  view.replaceChildren(h("h1", {}, "ゲーム"), gameTabs("rank"), tabs, list,
+    h("p", { class: "muted" }, "金持ちランキングは、ポイントの残高（株の評価額は含みません）。勝利数は、カジノで勝った回数です。上位20人を表示します。"));
+  load();
+}
+
+/* ----- 株 ----- */
+const STOCKS = [
+  { sym: "FOCS", name: "focusCHAT商事", p0: 100000 },
+  { sym: "NEKO", name: "ねこ運輸", p0: 50000 },
+  { sym: "KOME", name: "こめ農協", p0: 30000 },
+  { sym: "GAME", name: "ゲーム工房", p0: 80000 },
+  { sym: "SORA", name: "そら航空", p0: 200000 },
+];
+const fmtP = (c) => (Number(c) / 100).toLocaleString("ja-JP", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const buyCost = (p, q) => Math.floor((p * q * 101 + 9999) / 10000);   // 買い：1%上乗せ
+const sellGain = (p, q) => Math.floor((p * q * 99) / 10000);          // 売り：1%引き
+function sparkSvg(values) {
+  const lo = Math.min(...values), hi = Math.max(...values), W = 240, H = 50;
+  const pts = values.map((v, i) => (i / (values.length - 1) * W).toFixed(1) + "," + (hi === lo ? H / 2 : (H - 4 - (v - lo) / (hi - lo) * (H - 8))).toFixed(1)).join(" ");
+  const box = h("div", { class: "spark" });
+  box.innerHTML = '<svg viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="none" role="img" aria-label="価格の推移"><polyline fill="none" stroke="currentColor" stroke-width="2" points="' + pts + '"/></svg>';
+  return box;   // 数字だけで作るので、文字列を埋め込む危険はない
+}
+
+function stockPage() {
+  const markets = new Map(), qtys = new Map(), have = new Set(), cards = new Map();
+  const bal = h("b", {});
+  const grid = h("div");
+  const updateAll = () => cards.forEach((c) => c.update());
+  marketHook = () => { bal.textContent = wallet ? fmtN(wallet.balance) + "pt" : "…"; updateAll(); };
+  marketHook();
+
+  async function trade(sym, side, q) {
+    const m = markets.get(sym);
+    if (!m) throw new Error("価格を読み込み中です。");
+    if (m.pendingAt) throw new Error("価格を更新中です。少し待ってから、もう一度お試しください。");
+    if (side === "buy" && m.p < 150) throw new Error("この銘柄は倒産したため、買えません。");
+    if (!Number.isInteger(q) || q < 1 || q > 100000) throw new Error("株数は、1〜100,000の整数にしてください。");
+    if (blocked()) throw new Error("現在、取引できません。");
+    if (!wallet) throw new Error("ポイントの準備中です。");
+    const total = side === "buy" ? buyCost(m.p, q) : sellGain(m.p, q);
+    if (side === "buy" && wallet.balance < total) throw new Error("ポイントが足りません。（必要: " + fmtN(total) + "pt）");
+    if (side === "sell" && (qtys.get(sym) || 0) < q) throw new Error("持っている株数が足りません。");
+    const pref = doc(db, "positions", user.uid + "_" + sym);
+    if (!have.has(sym)) { await setDoc(pref, { uid: user.uid, sym, qty: 0 }); have.add(sym); }
+    const tref = doc(collection(db, "trades"));
+    const b = writeBatch(db);
+    b.set(tref, { uid: user.uid, sym, side, qty: q, price: m.p, total, at: serverTimestamp() });
+    b.update(doc(db, "wallets", user.uid), { balance: increment(side === "buy" ? -total : total), lastTrade: tref.id });
+    b.update(pref, { qty: increment(side === "buy" ? q : -q), lastTrade: tref.id });
+    await b.commit();
+    return total;
+  }
+
+  function makeCard(st) {
+    const price = h("span", { class: "price big" }, "…"), chg = h("span", {}), timer = h("span", { class: "muted" });
+    const sparkBox = h("div"), hold = h("div", { class: "muted" }), quote = h("div", { class: "muted" });
+    const qty = h("input", { type: "number", min: "1", max: "100000", step: "1", value: "1", "aria-label": st.name + "の株数" });
+    const run = async (side) => {
+      try { const t = await trade(st.sym, side, Number(qty.value)); notify((side === "buy" ? "買いました（-" : "売りました（+") + fmtN(t) + "pt）", true); }
+      catch (e) { notify(e.code === "permission-denied" ? "取引できませんでした。価格が更新された、倒産した銘柄、ポイント不足などの可能性があります。" : (e.message || "失敗しました。")); }
+    };
+    const buy = h("button", { onclick: () => run("buy") }, "買う"), sell = h("button", { class: "ghost", onclick: () => run("sell") }, "売る");
+    const node = h("div", { class: "box stockcard" },
+      h("div", { class: "row", style: "justify-content:space-between;align-items:baseline;flex-wrap:wrap" }, h("b", {}, st.name + "（" + st.sym + "）"), timer),
+      h("div", {}, price, " ", chg), sparkBox, hold,
+      h("div", { class: "row", style: "align-items:center;margin-top:8px" }, qty, buy, sell), quote);
+    const update = () => {
+      const m = markets.get(st.sym);
+      if (!m) { price.textContent = "準備中…"; return; }
+      const prev = m.hist[0], diff = m.p - prev, pct = prev ? diff / prev * 100 : 0;
+      price.textContent = fmtP(m.p) + "pt";
+      chg.textContent = (diff > 0 ? "▲ +" : diff < 0 ? "▼ " : "") + pct.toFixed(2) + "%";
+      chg.className = diff > 0 ? "up" : diff < 0 ? "down" : "muted";
+      sparkBox.replaceChildren(sparkSvg([...m.hist].reverse().concat([m.p])));
+      const left = m.lastAt.toMillis() + TICK_MS - Date.now();
+      timer.textContent = m.p < 150 ? "倒産（買えません）" : m.pendingAt ? "価格を更新中…" : left > 0 ? "次の更新まで " + Math.floor(left / 60000) + ":" + String(Math.floor(left / 1000) % 60).padStart(2, "0") : "まもなく更新";
+      const q = qtys.get(st.sym) || 0;
+      hold.textContent = "持ち株: " + fmtN(q) + "株（評価額 約 " + fmtN(sellGain(m.p, q)) + "pt）";
+      const n = Number(qty.value);
+      quote.textContent = Number.isInteger(n) && n >= 1 ? "買う: " + fmtN(buyCost(m.p, n)) + "pt ／ 売る: " + fmtN(sellGain(m.p, n)) + "pt（手数料1%込み）" : "";
+      buy.disabled = !!m.pendingAt || m.p < 150; sell.disabled = !!m.pendingAt;
+    };
+    qty.addEventListener("input", update);
+    return { node, update };
+  }
+  STOCKS.forEach((st) => { const c = makeCard(st); cards.set(st.sym, c); grid.append(c.node); c.update(); });
+
+  // 価格の更新：5分たっていたら、誰かのブラウザが「開始」→「完了」を行う（値動きは、開始した時刻から決まる）
+  const ticking = new Set();
+  async function tick() {
+    for (const [sym, m] of markets) {
+      if (ticking.has(sym)) continue;
+      const ref = doc(db, "market", sym);
+      try {
+        if (m.pendingAt) {
+          ticking.add(sym);
+          const ts = m.pendingAt, np = Number(G.nextPrice(BI(m.p), BI(ts.seconds), BI(ts.nanoseconds)));
+          await updateDoc(ref, { p: np, n: m.n + 1, lastAt: ts, pendingAt: null, hist: [m.p, ...m.hist.slice(0, 23)] });
+        } else if (Date.now() >= m.lastAt.toMillis() + TICK_MS + 1500 && !blocked()) {
+          ticking.add(sym);
+          await updateDoc(ref, { pendingAt: serverTimestamp() });
+        }
+      } catch { /* ほかの人が先に更新した。気にしなくてよい */ }
+      finally { ticking.delete(sym); }
+    }
+  }
+  let seeded = false;
+  const u1 = onSnapshot(collection(db, "market"), (snap) => {
+    snap.docs.forEach((d) => markets.set(d.id, d.data(snapOpt)));
+    if (!seeded) {   // まだない銘柄は、最初の価格で作る
+      seeded = true;
+      STOCKS.filter((st) => !markets.has(st.sym)).forEach((st) =>
+        setDoc(doc(db, "market", st.sym), { p: st.p0, n: 0, lastAt: serverTimestamp(), pendingAt: null, hist: Array(24).fill(st.p0) }).catch(() => {}));
+    }
+    updateAll();
+  }, (e) => { grid.replaceChildren(h("p", { class: "err" }, "読み込みエラー: " + e.code)); });
+  const u2 = onSnapshot(query(collection(db, "positions"), where("uid", "==", user.uid)), (snap) => {
+    qtys.clear(); have.clear();
+    snap.docs.forEach((d) => { const x = d.data(); qtys.set(x.sym, x.qty); have.add(x.sym); });
+    updateAll();
+  }, () => {});
+  const t1 = setInterval(tick, 4000), t2 = setInterval(updateAll, 1000);
+  cleanup = () => { u1(); u2(); clearInterval(t1); clearInterval(t2); };
+
+  view.replaceChildren(h("h1", {}, "ゲーム"), gameTabs("stock"),
+    h("div", { class: "box" }, h("div", {}, "ポイント残高: ", bal),
+      h("p", { class: "muted" }, "株価は、5分ごとに、1〜2%、上がるか下がるかします（ランダム）。売買には、手数料が1%かかります（買いは+1%、売りは-1%）。株価が1ポイント近くまで下がると「倒産」して、買えなくなります。")),
+    grid);
+}
+
+/* ---------- マーケット（URLをポイントで売り買いする） ---------- */
+const safeUrl = (u) => typeof u === "string" && /^https:\/\/\S+$/.test(u);
+const toMs = (t) => t?.toMillis?.() ?? 0;
+function marketTabs(active) {
+  const t = (key, href, label) => h("a", { href, class: active === key ? "on" : "" }, label);
+  return h("div", { class: "mtabs" }, t("browse", "#/market", "商品一覧"), t("new", "#/market/new", "出品する"), t("me", "#/market/me", "マイページ"));
+}
+const itemRow = (id, it) => h("a", { class: "room", href: "#/market/" + id },
+  h("div", { style: "flex:1;min-width:0;overflow-wrap:anywhere" }, h("b", {}, it.title),
+    h("small", {}, "@" + it.sellerUname + (it.desc ? " ・ " + excerpt(it.desc, 40) : ""))),
+  it.status === "sold" ? h("span", { class: "tag gray" }, "SOLD") : null,
+  h("span", { class: "price" }, fmtN(it.price) + "pt"));
+
+function marketPage(arg) {
+  if (!user) { view.replaceChildren(h("h1", {}, "マーケット"), loginPrompt("マーケット")); return; }
+  if (arg === "new") return marketNew();
+  if (arg === "me") return marketMe();
+  if (arg) return marketItem(arg);
+  marketBrowse();
+}
+
+function marketBrowse() {
+  const list = h("div", { class: "rooms" });
+  view.replaceChildren(h("h1", {}, "マーケット"), marketTabs("browse"),
+    h("p", { class: "muted" }, "ポイントを使って、URLを売り買いできます。ポイントは、はじめてのログインと、毎日のログインでもらえます。"), list);
+  const lzItems = lazy((snap) => {
+    list.replaceChildren(...(snap.empty ? [h("p", { class: "muted" }, "まだ出品がありません。")] : snap.docs.map((d) => itemRow(d.id, d.data(snapOpt)))));
+  });
+  const unsubItems = onSnapshot(query(collection(db, "items"), orderBy("createdAt", "desc"), limit(100)), lzItems, (e) => list.replaceChildren(h("p", { class: "err" }, "読み込みエラー: " + e.code)));
+  cleanup = () => { unsubItems(); lzItems.stop(); };
+}
+
+function marketNew() {
+  const err = h("div", { class: "err", role: "alert" });
+  const title = h("input", { maxlength: "40", placeholder: "商品名（40文字まで）", "aria-label": "商品名" });
+  const desc = h("textarea", { maxlength: String(MAX_LEN), placeholder: "説明（200文字まで・省略可）", "aria-label": "説明" });
+  const descCount = withCounter(desc);
+  const price = h("input", { type: "number", min: "1", max: "999999999999", step: "1", placeholder: "1〜999,999,999,999", "aria-label": "価格" });
+  const url = h("input", { type: "url", maxlength: "300", placeholder: "https:// から始まるURL", "aria-label": "売るURL" });
+  const submit = async () => {
+    const t = title.value.trim(), d = desc.value.trim(), u = url.value.trim(), pr = Number(price.value);
+    if (!t) { err.textContent = "商品名を入力してください。"; return; }
+    if (hasRepeat(t)) { err.textContent = "商品名に、同じ文字が3文字以上続いているため、出品できません。"; return; }
+    const bad = d ? checkText(d) : null;
+    if (bad) { err.textContent = "説明: " + bad; return; }
+    if (!Number.isInteger(pr) || pr < 1 || pr > 999999999999) { err.textContent = "価格は、1〜999,999,999,999の整数にしてください。"; return; }
+    if (!safeUrl(u) || u.length > 300) { err.textContent = "URLは、https:// から始まる、300文字までのものにしてください。"; return; }
+    if (!wallet) { err.textContent = "ポイントの準備中です。少し待って、もう一度試してください。"; return; }
+    try {
+      const ref = doc(collection(db, "items"));
+      const b = writeBatch(db);
+      b.set(ref, { sellerId: user.uid, sellerUname: uidOf(), sellerName: myName(), title: t, desc: d, price: pr, status: "selling", createdAt: serverTimestamp() });
+      b.set(doc(db, "itemSecrets", ref.id), { sellerId: user.uid, url: u });   // URLは、購入した人だけが読める場所に保存
+      await b.commit();
+      location.hash = "#/market/" + ref.id;
+    } catch (e) { err.textContent = "出品に失敗しました: " + e.code; }
+  };
+  view.replaceChildren(h("h1", {}, "出品する"), marketTabs("new"),
+    blocked() ? banBanner() : h("div", { class: "box" },
+      h("label", {}, "商品名", title), h("label", {}, "説明（省略可）", desc), descCount,
+      h("label", {}, "価格（pt）", price), h("label", {}, "売るURL", url),
+      h("p", { class: "muted" }, "URLは、買った人にだけ表示されます。違法なもの、他人の個人情報、ウイルスや詐欺のページ、アダルトなものは、出品できません。見つかった出品は、管理者が削除します。"),
+      h("button", { onclick: submit }, "出品する"), err));
+}
+
+function marketItem(id) {
+  const itemRef = doc(db, "items", id);
+  const box = h("div");
+  const secretBox = h("div", { class: "box" });
+  const bal = h("span", {});
+  let it = null, secretLoaded = false;
+  marketHook = () => { bal.textContent = wallet ? fmtN(wallet.balance) + "pt" : "…"; };
+  marketHook();
+  view.replaceChildren(h("a", { href: "#/market" }, "← マーケット"), box);
+
+  const loadSecret = async () => {
+    if (secretLoaded) return;
+    secretLoaded = true;
+    try {
+      const s = await getDoc(doc(db, "itemSecrets", id));
+      const u = s.exists() ? s.data().url : null;
+      secretBox.replaceChildren(h("b", {}, "URL"),
+        u ? (safeUrl(u) ? h("div", {}, h("a", { href: u, target: "_blank", rel: "noopener noreferrer" }, u)) : h("div", { class: "body" }, u))
+          : h("p", { class: "muted" }, "URLを取得できませんでした。"),
+        h("p", { class: "muted" }, "出品者が設定した外部のページです。安全性は保証されません。個人情報などは入力しないでください。"));
+    } catch (e) { secretLoaded = false; secretBox.replaceChildren(h("p", { class: "err" }, "URLを読み込めません: " + e.code)); }
+  };
+  const removeItem = async (msg, back) => {
+    if (!(await askConfirm(msg))) return;
+    try {
+      const b = writeBatch(db);
+      b.delete(itemRef); b.delete(doc(db, "itemSecrets", id));
+      await b.commit();
+      location.hash = back;
+    } catch (e) { notify("失敗しました: " + e.code); }
+  };
+  const buy = async () => {
+    if (!wallet) { notify("ポイントの準備中です。"); return; }
+    if (wallet.balance < it.price) { notify("ポイントが足りません。（残高 " + wallet.balance + "pt）"); return; }
+    if (!(await askConfirm("「" + it.title + "」を " + it.price + "pt で購入します。購入後は取り消せません。よろしいですか？"))) return;
+    try {
+      // 4つの更新を、まとめて1回で行う（途中で止まって、ポイントだけ減ることはない）
+      const b = writeBatch(db);
+      b.update(itemRef, { status: "sold", buyerId: user.uid, buyerUname: uidOf(), soldAt: serverTimestamp() });
+      b.set(doc(db, "purchases", id), { buyerId: user.uid, sellerId: it.sellerId, price: it.price, at: serverTimestamp() });
+      b.update(doc(db, "wallets", user.uid), { balance: increment(-it.price), lastTx: id });
+      b.update(doc(db, "wallets", it.sellerId), { balance: increment(it.price), lastTx: id });
+      await b.commit();
+      notify("購入しました！", true);
+    } catch (e) { notify("購入に失敗しました: " + e.code + "（もう一度試してください）"); }
+  };
+
+  const render = (d) => {
+    if (!d.exists()) { box.replaceChildren(h("h1", {}, "商品が見つかりません"), h("p", { class: "muted" }, "出品が取り下げられたか、削除されました。")); return; }
+    it = d.data(snapOpt);
+    const mine = it.sellerId === user.uid, bought = it.buyerId === user.uid;
+    const parts = [
+      h("h1", {}, it.title, it.status === "sold" ? h("span", { class: "tag gray" }, "SOLD") : null),
+      h("div", { class: "box" }, h("div", { class: "price big" }, fmtN(it.price) + "pt"),
+        h("div", { class: "muted" }, "出品者: ", nameTag(it.sellerUname, it.sellerName)),
+        it.desc ? h("div", { class: "body" }, it.desc) : null)];
+    if (it.status === "selling") {
+      if (mine) parts.push(h("div", { class: "box" }, h("button", { class: "danger", onclick: () => removeItem("出品を取り下げます。よろしいですか？", "#/market/me") }, "出品を取り下げる")));
+      else parts.push(h("div", { class: "box" }, h("div", { class: "muted" }, "あなたの残高: ", bal),
+        blocked() ? banBanner() : h("button", { onclick: buy }, fmtN(it.price) + "ptで購入する"),
+        h("p", { class: "muted" }, "購入すると、出品者が設定したURLが表示されます。")));
+    } else if (!(mine || bought || isStaff())) parts.push(h("p", { class: "muted" }, "この商品は売り切れです。"));
+    if (mine || bought || isStaff()) { parts.push(secretBox); loadSecret(); }
+    if (isStaff() && !mine) parts.push(h("div", { class: "box" }, h("button", { class: "danger sm", onclick: () => removeItem("この出品を削除します（管理者）。よろしいですか？", "#/market") }, "この出品を削除（管理者）")));
+    box.replaceChildren(...parts);
+    marketHook?.();
+  };
+  cleanup = onSnapshot(itemRef, render, (e) => box.replaceChildren(h("p", { class: "err" }, "読み込みエラー: " + e.code)));
+}
+
+function marketMe() {
+  const buyBox = h("div", { class: "rooms" }), sellBox = h("div", { class: "rooms" });
+  const bal = h("b", {});
+  marketHook = () => { bal.textContent = wallet ? fmtN(wallet.balance) + "pt" : "…"; };
+  marketHook();
+  view.replaceChildren(h("h1", {}, "マイページ"), marketTabs("me"),
+    h("div", { class: "box" }, h("div", {}, "ポイント残高: ", bal),
+      h("p", { class: "muted" }, "ポイントがもらえる条件："),
+      h("ul", { class: "muted" },
+        h("li", {}, "はじめてのログイン（財布を作ったとき）：+50pt（1回だけ）"),
+        h("li", {}, "毎日、最初にログインしたとき：+10pt（日本時間の0時で切り替わります）"),
+        h("li", {}, "出品した商品が売れたとき：その代金")),
+      h("p", { class: "muted" }, "ポイントは、このサイトの中だけで使えます。現金などには交換できません。")),
+    h("h2", {}, "購入したもの"), buyBox, h("h2", {}, "出品したもの"), sellBox);
+  const fill = (box, snap, key, empty) => {
+    const rows = snap.docs.map((d) => [d.id, d.data(snapOpt)]).sort((a, b) => toMs(b[1][key]) - toMs(a[1][key]));
+    box.replaceChildren(...(rows.length ? rows.map(([id, it]) => itemRow(id, it)) : [h("p", { class: "muted" }, empty)]));
+  };
+  const onErr = (e) => buyBox.replaceChildren(h("p", { class: "err" }, "読み込みエラー: " + e.code));
+  const u1 = onSnapshot(query(collection(db, "items"), where("buyerId", "==", user.uid)), (snap) => fill(buyBox, snap, "soldAt", "まだ購入したものはありません。"), onErr);
+  const u2 = onSnapshot(query(collection(db, "items"), where("sellerId", "==", user.uid)), (snap) => fill(sellBox, snap, "createdAt", "まだ出品したものはありません。"), onErr);
+  cleanup = () => { u1(); u2(); };
+}
+
+/* ---------- オーナー：ポイントを自由に変える ---------- */
+const PT_MAX = 999999999999999;
+async function openPointDialog(u) {
+  const d = $("#ptDlg"), amt = $("#ptAmt"), err = $("#ptErr");
+  const ref = doc(db, "wallets", u.id);
+  $("#ptWho").textContent = (u.name || "") + " @" + u.uname + " のポイント";
+  err.textContent = ""; amt.value = "";
+  const refresh = async () => {
+    try {
+      const s = await getDoc(ref);
+      $("#ptNow").textContent = s.exists() ? "いまの残高: " + fmtN(s.data().balance) + "pt" : "この人は、まだ財布がありません（一度ログインすると作られます）。";
+    } catch (e) { $("#ptNow").textContent = "読み込めません: " + e.code; }
+  };
+  const apply = (mode) => async () => {
+    const n = Number(amt.value);
+    if (!Number.isInteger(n) || n < 0 || n > PT_MAX) { err.textContent = "0〜" + fmtN(PT_MAX) + " の整数を入れてください。"; return; }
+    try {
+      const data = mode === "set" ? { balance: n } : { balance: increment(mode === "add" ? n : -n) };
+      await updateDoc(ref, data);
+      err.textContent = ""; amt.value = "";
+      notify("ポイントを変更しました。", true);
+      refresh();
+    } catch (e) { err.textContent = e.code === "permission-denied" ? "変更できませんでした。結果が0未満、または上限を超える可能性があります。" : "失敗しました: " + (e.code || e.message); }
+  };
+  $("#ptAdd").onclick = apply("add"); $("#ptSub").onclick = apply("sub"); $("#ptSet").onclick = apply("set");
+  $("#ptClose").onclick = () => d.close();
+  await refresh();
+  d.showModal();
+}
+
+/* ---------- 管理パネル（owner / admin） ---------- */
+function adminPage() {
+  if (!user || !isStaff()) { view.replaceChildren(h("h1", {}, "管理パネル"), h("p", { class: "muted" }, "権限がありません。")); return; }
+  const err = h("div", { class: "err", role: "alert" });
+  const root = h("div");
+  view.replaceChildren(h("h1", {}, "管理パネル"), err, root);
+  const S = { users: [], bans: new Map(), roles: new Map(), mods: new Map(), rooms: [], official: [] };
+  const run = (fn) => async () => { try { await fn(); err.textContent = ""; } catch (e) { err.textContent = "失敗しました: " + (e.code || e.message); } };
+  const row = (left, ...acts) => h("div", { class: "urow" }, h("div", { class: "who2" }, left), acts);
+
+  // 公式の部屋を追加するフォーム（入力欄は作り直さない＝描画し直しても入力が消えない）
+  const offCode = h("input", { placeholder: "既存の部屋コード（空欄なら新しい部屋を作る）", "aria-label": "部屋コード", maxlength: "20", style: "text-transform:uppercase" });
+  const offName = h("input", { placeholder: "部屋の名前", "aria-label": "公式の部屋の名前", maxlength: "30" });
+  const offDesc = h("input", { placeholder: "ひとこと説明（省略可）", "aria-label": "説明", maxlength: "60" });
+  const addOfficial = run(async () => {
+    let code = offCode.value.trim().toUpperCase().replace(/\s/g, "");
+    let name = offName.value.trim();
+    if (code) {
+      if (!/^[A-Z0-9-]{3,20}$/.test(code)) throw { message: "部屋コードは半角英数字と - で3〜20文字にしてください。" };
+      if (OFFICIAL.some((r) => r.code === code) || S.official.some((r) => r.id === code)) throw { message: "その部屋は、すでに公式です。" };
+      const d = await getDoc(doc(db, "rooms", code));
+      if (!d.exists()) throw { message: "その部屋コードの部屋が見つかりません。" };
+      if (!name) name = d.data().name;
+    } else code = "OFFICIAL-" + newCode();
+    if (!name) throw { message: "部屋の名前を入力してください。" };
+    await setDoc(doc(db, "officialRooms", code), { name, desc: offDesc.value.trim(), by: uidOf(), createdAt: serverTimestamp() });
+    offCode.value = offName.value = offDesc.value = "";
+  });
+
+  function render() {
+    const parts = [h("h2", {}, "ユーザー（" + S.users.length + "人）")];
+    if (!S.users.length) parts.push(h("p", { class: "muted" }, "まだユーザーがいません。"));
+    S.users.forEach((u) => {
+      const isOwnerU = !!OWNER.uid && u.id === OWNER.uid, isAdminU = S.roles.has(u.id), isModU = S.mods.has(u.id), banned = S.bans.has(u.id), self = u.id === user.uid;
+      const acts = [];
+      if (me.owner) acts.push(h("button", { class: "sm ghost", onclick: () => openPointDialog(u) }, "ポイント"));   // オーナーだけ：ポイントを自由に変える
+      if (!isOwnerU && !self) {
+        if (me.owner || !isAdminU) {  // admin は、他の admin をBANできない（オーナーと自分も対象外）
+          acts.push(h("button", { class: "sm" + (banned ? " ghost" : " danger"), onclick: run(async () => {
+            if (banned) { await deleteDoc(doc(db, "bans", u.id)); return; }
+            if (!(await askConfirm(u.name + "（@" + u.uname + "）をBANします。よろしいですか？"))) return;
+            await setDoc(doc(db, "bans", u.id), { uname: u.uname, name: u.name, by: uidOf(), at: serverTimestamp() });
+          }) }, banned ? "BAN解除" : "BAN"));
+        }
+        if (me.owner) {
+          // 管理者とモデレーターは、どちらか1つだけ（切り替えると、もう一方は外れる）
+          acts.push(h("button", { class: "sm ghost", onclick: run(async () => {
+            const b = writeBatch(db);
+            if (isAdminU) b.delete(doc(db, "roles", u.id));
+            else { b.set(doc(db, "roles", u.id), { uname: u.uname, at: serverTimestamp() }); b.delete(doc(db, "mods", u.id)); }
+            await b.commit();
+          }) }, isAdminU ? "adminを解除" : "adminにする"));
+          acts.push(h("button", { class: "sm ghost", onclick: run(async () => {
+            const b = writeBatch(db);
+            if (isModU) b.delete(doc(db, "mods", u.id));
+            else { b.set(doc(db, "mods", u.id), { uname: u.uname, at: serverTimestamp() }); b.delete(doc(db, "roles", u.id)); }
+            await b.commit();
+          }) }, isModU ? "モデレーターを解除" : "モデレーターにする"));
+        }
+      }
+      parts.push(row([nameTag(u.uname, u.name), banned ? h("span", { class: "tag red" }, "BAN中") : null], acts));
+    });
+
+    parts.push(h("h2", {}, "公式の部屋"));
+    OFFICIAL.forEach((r) => parts.push(row([h("span", { class: "nm" }, r.name), h("span", { class: "tag" }, "公式"), h("span", { class: "uid" }, "固定")], h("a", { href: "#/chat/" + r.code }, "開く"))));
+    S.official.forEach((r) => parts.push(row([h("span", { class: "nm" }, r.name), h("span", { class: "tag" }, "公式"), h("span", { class: "uid" }, "コード " + r.id + " ／ 追加 @" + (r.by || "?"))],
+      h("a", { href: "#/chat/" + r.id }, "開く"),
+      me.owner ? h("button", { class: "ghost sm", onclick: run(async () => {
+        if (!(await askConfirm("「" + r.name + "」を公式の部屋から外します。部屋とメッセージは残ります。よろしいですか？"))) return;
+        await deleteDoc(doc(db, "officialRooms", r.id));
+      }) }, "公式から外す") : null)));
+    if (me.owner) parts.push(h("div", { class: "box", style: "margin-top:10px" }, h("b", {}, "公式の部屋を追加する"), offCode, offName, offDesc,
+      h("button", { onclick: addOfficial }, "公式に追加する"),
+      h("p", { class: "muted" }, "部屋コードを入れると、その部屋が公式になります。空欄なら、新しい公式の部屋を作ります。")));
+
+    if (isStaff()) {
+      parts.push(h("h2", {}, "オープンチャット管理"));
+      OFFICIAL.forEach((r) => parts.push(row([h("span", { class: "nm" }, r.name), h("span", { class: "tag" }, "公式")],
+        h("a", { href: "#/chat/" + r.code }, "開く"),
+        h("button", { class: "danger sm", onclick: run(async () => {
+          if (!(await askConfirm(r.name + " のメッセージを全部削除します。よろしいですか？"))) return;
+          await deleteAll(collection(db, "rooms", r.code, "messages"));
+        }) }, "メッセージを全削除"))));
+      if (!S.rooms.length) parts.push(h("p", { class: "muted" }, "ユーザーが作った部屋はまだありません。"));
+      S.rooms.forEach((r) => parts.push(row([h("span", { class: "nm" }, r.name), h("span", { class: "uid" }, "コード " + r.id + " ／ 作成 @" + (r.uname || "?"))],
+        h("a", { href: "#/chat/" + r.id }, "開く"),
+        h("button", { class: "danger sm", onclick: run(async () => {
+          if (!(await askConfirm("部屋「" + r.name + "」とそのメッセージを全部削除します。よろしいですか？"))) return;
+          await deleteAll(collection(db, "rooms", r.id, "messages"));
+          await deleteDoc(doc(db, "rooms", r.id));
+        }) }, "部屋を削除"))));
+    }
+    root.replaceChildren(...parts.filter(Boolean));
+  }
+
+  const onErr = (e) => { err.textContent = "読み込みエラー: " + e.code; };
+  const subs = [
+    onSnapshot(query(collection(db, "users"), orderBy("updatedAt", "desc"), limit(200)), (s) => { S.users = s.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) })); render(); }, onErr),
+    onSnapshot(collection(db, "bans"), (s) => { S.bans = new Map(s.docs.map((d) => [d.id, d.data()])); render(); }, onErr),
+    onSnapshot(collection(db, "roles"), (s) => { S.roles = new Map(s.docs.map((d) => [d.id, d.data()])); render(); }, onErr),
+    onSnapshot(collection(db, "mods"), (s) => { S.mods = new Map(s.docs.map((d) => [d.id, d.data()])); render(); }, onErr),
+    onSnapshot(query(collection(db, "officialRooms"), orderBy("createdAt", "asc")), (s) => { S.official = s.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) })); render(); }, onErr),
+  ];
+  if (isStaff()) {
+    subs.push(onSnapshot(query(collection(db, "rooms"), orderBy("createdAt", "desc"), limit(100)), (s) => { S.rooms = s.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) })); render(); }, onErr));
+  }
+  cleanup = () => subs.forEach((f) => f());
+  render();
+}
+</script>
+</body>
+</html>
