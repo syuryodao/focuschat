@@ -89,18 +89,18 @@ service cloud.firestore {
     function sd(sec, nano) { return (sec * 1000000 + math.floor((nano) / (1000))) % 2147483647; }
     function rn(s, k, n) { return mix(mix(s + 7919 * (k + 1)) + 104729 * (k + 1)) % n; }
 
-    function payChohan(s, a, amt) { return ((rn(s, 0, 6) + rn(s, 1, 6)) % 2 == a) ? math.floor((amt * 19) / (10)) : 0; }
+    function payChohan(s, a, amt) { return ((rn(s, 0, 6) + rn(s, 1, 6)) % 2 == a) ? math.floor((amt * 21) / (10)) : 0; }
 
-    function rpsRes(d, amt) { return d == 1 ? math.floor((amt * 185) / (100)) : (d == 0 ? amt : 0); }
+    function rpsRes(d, amt) { return d == 1 ? math.floor((amt * 215) / (100)) : (d == 0 ? amt : 0); }
     function payRps(s, a, amt) { return rpsRes((rn(s, 0, 3) - a + 3) % 3, amt); }
 
-    function slotRes(x, y, z, amt) { return (x == y && y == z) ? amt * 35 : ((x == y || y == z || x == z) ? math.floor((amt * 21) / (10)) : 0); }
+    function slotRes(x, y, z, amt) { return (x == y && y == z) ? amt * 35 : ((x == y || y == z || x == z) ? math.floor((amt * 26) / (10)) : 0); }
     function paySlot(s, amt) { return slotRes(rn(s, 0, 10), rn(s, 1, 10), rn(s, 2, 10), amt); }
 
-    function ecardRes(sp, a, b, amt) { return a == 0 ? (b == 0 ? (sp ? 0 : math.floor((amt * 118) / (100))) : (sp ? math.floor((amt * 118) / (100)) : 0)) : ((b == 0 && sp) ? math.floor((amt * 47) / (10)) : 0); }
+    function ecardRes(sp, a, b, amt) { return a == 0 ? (b == 0 ? (sp ? 0 : math.floor((amt * 131) / (100))) : (sp ? math.floor((amt * 131) / (100)) : 0)) : ((b == 0 && sp) ? math.floor((amt * 525) / (100)) : 0); }
     function payEcard(s, a, b, amt) { return ecardRes(rn(s, 0, 5) == 0, a, b, amt); }
 
-    function hanaRes(p, d, amt) { return p > d ? math.floor((amt * 21) / (10)) : 0; }
+    function hanaRes(p, d, amt) { return p > d ? math.floor((amt * 233) / (100)) : 0; }
     function payHana(s, amt) { return hanaRes((rn(s, 0, 10) + rn(s, 1, 10) + 2) % 10, (rn(s, 2, 10) + rn(s, 3, 10) + 2) % 10, amt); }
 
     function val(c) { return c > 10 ? 10 : c; }
@@ -109,7 +109,7 @@ service cloud.firestore {
     function bjTot(n, c0, c1, c2, c3) { return bjBest(val(c0) + val(c1) + (n > 2 ? val(c2) : 0) + (n > 3 ? val(c3) : 0), ace(c0) + ace(c1) + (n > 2 ? ace(c2) : 0) + (n > 3 ? ace(c3) : 0)); }
     function bjEnc(lim, t2, t3, t4) { return (t2 == 21 ? 100 : 0) + (t2 >= lim ? t2 : (t3 >= lim ? t3 : t4)); }
     function bjFinal(lim, c0, c1, c2, c3) { return bjEnc(lim, bjTot(2, c0, c1, c2, c3), bjTot(3, c0, c1, c2, c3), bjTot(4, c0, c1, c2, c3)); }
-    function bjRes(pe, de, amt) { return pe >= 100 ? (de >= 100 ? amt : math.floor((amt * 25) / (10))) : (de >= 100 ? 0 : (pe % 100 > 21 ? 0 : (de % 100 > 21 ? amt * 2 : (pe % 100 > de % 100 ? amt * 2 : (pe % 100 == de % 100 ? amt : 0))))); }
+    function bjRes(pe, de, amt) { return pe >= 100 ? (de >= 100 ? amt : math.floor((amt * 275) / (100))) : (de >= 100 ? 0 : (pe % 100 > 21 ? 0 : (de % 100 > 21 ? math.floor((amt * 225) / (100)) : (pe % 100 > de % 100 ? math.floor((amt * 225) / (100)) : (pe % 100 == de % 100 ? amt : 0))))); }
     function payBj(s, lim, amt) { return bjRes(bjFinal(lim, rn(s, 0, 13) + 1, rn(s, 1, 13) + 1, rn(s, 2, 13) + 1, rn(s, 3, 13) + 1), bjFinal(17, rn(s, 4, 13) + 1, rn(s, 5, 13) + 1, rn(s, 6, 13) + 1, rn(s, 7, 13) + 1), amt); }
 
     function payout(g, a, b, amt, s) { return g == 'chohan' ? payChohan(s, a, amt) : (g == 'rps' ? payRps(s, a, amt) : (g == 'slot' ? paySlot(s, amt) : (g == 'ecard' ? payEcard(s, a, b, amt) : (g == 'hana' ? payHana(s, amt) : (g == 'bj' ? payBj(s, a, amt) : 0))))); }
@@ -150,9 +150,9 @@ service cloud.firestore {
         && request.resource.data.balance == resource.data.balance + pay
         && request.resource.data.get('wins', 0) == resource.data.get('wins', 0) + (pay > before.amount ? 1 : 0);
     }
-    // 株：銘柄ごとの最初の価格（小数2桁ぶん×100）
+    // 株：銘柄ごとの最初の価格（小数2桁ぶん×100。10000 = 100.00pt）
     function p0(sym) {
-      return sym == 'FOCS' ? 100000 : (sym == 'NEKO' ? 50000 : (sym == 'KOME' ? 30000 : (sym == 'GAME' ? 80000 : (sym == 'SORA' ? 200000 : 0))));
+      return sym == 'FOCS' ? 10000 : (sym == 'NEKO' ? 5000 : (sym == 'KOME' ? 3000 : (sym == 'GAME' ? 8000 : (sym == 'SORA' ? 20000 : 0))));
     }
     // 売買の記録：価格は今の価格ぴったり。更新中は取引できない。買いは1%上乗せ、売りは1%引き。倒産した銘柄は買えない
     function tradeOk(sym, side, qty, price, total) {
@@ -443,20 +443,20 @@ service cloud.firestore {
         && request.resource.data.settled == true;
     }
 
-    // ===== 株の価格（5分ごとに、1〜2%動く。新しい価格は、決まった式で計算した値だけ）=====
+    // ===== 株の価格（2分ごとに、1〜2%動く。新しい価格は、決まった式で計算した値だけ）=====
     match /market/{sym} {
       allow read: if signedIn();
       allow create: if canWrite() && p0(sym) > 0
         && request.resource.data.keys().hasOnly(['p', 'n', 'lastAt', 'pendingAt', 'hist'])
         && request.resource.data.p == p0(sym) && request.resource.data.n == 0
-        && request.resource.data.lastAt == request.time && request.resource.data.pendingAt == null
+        && request.resource.data.lastAt <= request.time && request.resource.data.pendingAt == null
         && request.resource.data.hist.size() == 24
         && request.resource.data.hist[0] == p0(sym) && request.resource.data.hist[23] == p0(sym);
       allow update: if canWrite()
         && (
-          // ① 更新の開始：前の更新から5分たっていたら、誰でも始められる（開始した時刻が、値動きを決める）
+          // ① 更新の開始：前の更新から2分たっていたら、誰でも始められる（開始した時刻が、値動きを決める）
           (resource.data.pendingAt == null
-            && request.time >= resource.data.lastAt + duration.value(5, 'm')
+            && request.time >= resource.data.lastAt + duration.value(2, 'm')
             && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pendingAt'])
             && request.resource.data.pendingAt == request.time)
           // ② 更新の完了：新しい価格は、開始した時刻から決まった式で計算した値だけ
@@ -466,8 +466,10 @@ service cloud.firestore {
             && request.resource.data.n == resource.data.n + 1
             && request.resource.data.lastAt == resource.data.pendingAt
             && request.resource.data.pendingAt == null
-            && request.resource.data.hist == [resource.data.p].concat(resource.data.hist[0:23]))
+            && request.resource.data.hist.size() == 24
+            && request.resource.data.hist[0] == resource.data.p)
         );
+      allow delete: if isOwner();   // オーナーだけが、株価を最初に戻せる（消すと、画面が、最初の価格で作り直す）
     }
 
     // ===== 株の売買の記録（本人だけが読める）=====
@@ -721,6 +723,7 @@ RULES_END
   button.seg.on { background: var(--accent); border-color: var(--accent); color: #fff; }
   .optrow { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 6px 0; }
   .optrow > b { font-size: 13px; color: var(--sub); margin-right: 4px; }
+  button.big { font-size: 20px; padding: 10px 40px; }
   .gres { font-size: 20px; line-height: 2; overflow-wrap: anywhere; }
   .reels { display: flex; gap: 10px; font-size: 44px; }
   .reel { background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; padding: 4px 12px; }
@@ -1950,18 +1953,18 @@ const G = (() => {
   function sd(sec, nano) { return (sec * 1000000n + ((nano) / (1000n))) % 2147483647n; }
   function rn(s, k, n) { return mix(mix(s + 7919n * (k + 1n)) + 104729n * (k + 1n)) % n; }
 
-  function payChohan(s, a, amt) { return ((rn(s, 0n, 6n) + rn(s, 1n, 6n)) % 2n == a) ? ((amt * 19n) / (10n)) : 0n; }
+  function payChohan(s, a, amt) { return ((rn(s, 0n, 6n) + rn(s, 1n, 6n)) % 2n == a) ? ((amt * 21n) / (10n)) : 0n; }
 
-  function rpsRes(d, amt) { return d == 1n ? ((amt * 185n) / (100n)) : (d == 0n ? amt : 0n); }
+  function rpsRes(d, amt) { return d == 1n ? ((amt * 215n) / (100n)) : (d == 0n ? amt : 0n); }
   function payRps(s, a, amt) { return rpsRes((rn(s, 0n, 3n) - a + 3n) % 3n, amt); }
 
-  function slotRes(x, y, z, amt) { return (x == y && y == z) ? amt * 35n : ((x == y || y == z || x == z) ? ((amt * 21n) / (10n)) : 0n); }
+  function slotRes(x, y, z, amt) { return (x == y && y == z) ? amt * 35n : ((x == y || y == z || x == z) ? ((amt * 26n) / (10n)) : 0n); }
   function paySlot(s, amt) { return slotRes(rn(s, 0n, 10n), rn(s, 1n, 10n), rn(s, 2n, 10n), amt); }
 
-  function ecardRes(sp, a, b, amt) { return a == 0n ? (b == 0n ? (sp ? 0n : ((amt * 118n) / (100n))) : (sp ? ((amt * 118n) / (100n)) : 0n)) : ((b == 0n && sp) ? ((amt * 47n) / (10n)) : 0n); }
+  function ecardRes(sp, a, b, amt) { return a == 0n ? (b == 0n ? (sp ? 0n : ((amt * 131n) / (100n))) : (sp ? ((amt * 131n) / (100n)) : 0n)) : ((b == 0n && sp) ? ((amt * 525n) / (100n)) : 0n); }
   function payEcard(s, a, b, amt) { return ecardRes(rn(s, 0n, 5n) == 0n, a, b, amt); }
 
-  function hanaRes(p, d, amt) { return p > d ? ((amt * 21n) / (10n)) : 0n; }
+  function hanaRes(p, d, amt) { return p > d ? ((amt * 233n) / (100n)) : 0n; }
   function payHana(s, amt) { return hanaRes((rn(s, 0n, 10n) + rn(s, 1n, 10n) + 2n) % 10n, (rn(s, 2n, 10n) + rn(s, 3n, 10n) + 2n) % 10n, amt); }
 
   function val(c) { return c > 10n ? 10n : c; }
@@ -1970,7 +1973,7 @@ const G = (() => {
   function bjTot(n, c0, c1, c2, c3) { return bjBest(val(c0) + val(c1) + (n > 2n ? val(c2) : 0n) + (n > 3n ? val(c3) : 0n), ace(c0) + ace(c1) + (n > 2n ? ace(c2) : 0n) + (n > 3n ? ace(c3) : 0n)); }
   function bjEnc(lim, t2, t3, t4) { return (t2 == 21n ? 100n : 0n) + (t2 >= lim ? t2 : (t3 >= lim ? t3 : t4)); }
   function bjFinal(lim, c0, c1, c2, c3) { return bjEnc(lim, bjTot(2n, c0, c1, c2, c3), bjTot(3n, c0, c1, c2, c3), bjTot(4n, c0, c1, c2, c3)); }
-  function bjRes(pe, de, amt) { return pe >= 100n ? (de >= 100n ? amt : ((amt * 25n) / (10n))) : (de >= 100n ? 0n : (pe % 100n > 21n ? 0n : (de % 100n > 21n ? amt * 2n : (pe % 100n > de % 100n ? amt * 2n : (pe % 100n == de % 100n ? amt : 0n))))); }
+  function bjRes(pe, de, amt) { return pe >= 100n ? (de >= 100n ? amt : ((amt * 275n) / (100n))) : (de >= 100n ? 0n : (pe % 100n > 21n ? 0n : (de % 100n > 21n ? ((amt * 225n) / (100n)) : (pe % 100n > de % 100n ? ((amt * 225n) / (100n)) : (pe % 100n == de % 100n ? amt : 0n))))); }
   function payBj(s, lim, amt) { return bjRes(bjFinal(lim, rn(s, 0n, 13n) + 1n, rn(s, 1n, 13n) + 1n, rn(s, 2n, 13n) + 1n, rn(s, 3n, 13n) + 1n), bjFinal(17n, rn(s, 4n, 13n) + 1n, rn(s, 5n, 13n) + 1n, rn(s, 6n, 13n) + 1n, rn(s, 7n, 13n) + 1n), amt); }
 
   function payout(g, a, b, amt, s) { return g == 'chohan' ? payChohan(s, a, amt) : (g == 'rps' ? payRps(s, a, amt) : (g == 'slot' ? paySlot(s, amt) : (g == 'ecard' ? payEcard(s, a, b, amt) : (g == 'hana' ? payHana(s, amt) : (g == 'bj' ? payBj(s, a, amt) : 0n))))); }
@@ -1988,7 +1991,7 @@ const RN = (s, k, n) => Number(G.rn(s, BI(k), BI(n)));
 const payoutOf = (game, a, b, amount, ts) => Number(G.payout(game, BI(a), BI(b), BI(amount), seedOf(ts)));
 const MAX_BET = 100000;        // 掛け金の上限
 const VIP_LINE = 1000000;      // VIPに加入できるポイント
-const TICK_MS = 5 * 60 * 1000; // 株価が動く間隔（ルールの duration.value(5, 'm') と同じ）
+const TICK_MS = 2 * 60 * 1000; // 株価が動く間隔（ルールの duration.value(2, 'm') と同じ）
 
 function gameTabs(active) {
   const t = (key, href, label) => h("a", { href, class: active === key ? "on" : "" }, label);
@@ -2011,17 +2014,15 @@ const SUITS = ["♠", "♥", "♦", "♣"];
 const gcard = (rank, suit) => h("span", { class: "gcard" + (suit === 1 || suit === 2 ? " red" : "") }, RANKS[rank - 1] + SUITS[suit]);
 
 const GAME_DEFS = [
-  { id: "chohan", name: "丁半", a0: 0, note: "サイコロ2つの合計が、偶数なら「丁」、奇数なら「半」。当たると 1.9倍。",
-    opts: [{ key: "a", label: "予想", base: 0, values: ["丁（偶数）", "半（奇数）"] }] },
-  { id: "rps", name: "じゃんけん", a0: 0, note: "コンピューターと1回勝負。勝つと 1.85倍。あいこは、掛け金が戻ります。",
+  { id: "chohan", name: "丁半", a0: 0, note: "サイコロ2つの合計が、偶数なら「丁」、奇数なら「半」。当たると 2.1倍。",
+    opts: [{ key: "a", label: "どっち？", base: 0, values: ["丁（偶数）", "半（奇数）"] }] },
+  { id: "rps", name: "じゃんけん", a0: 0, note: "コンピューターと1回勝負。勝つと 2.15倍。あいこは、掛け金が戻ります。",
     opts: [{ key: "a", label: "出す手", base: 0, values: HAND_ICON }] },
-  { id: "slot", name: "パチスロ", a0: 0, note: "3つのリールが回ります。3つそろうと 35倍、2つそろうと 2.1倍。", opts: [] },
-  { id: "ecard", name: "Eカード", a0: 0, note: "1回勝負。皇帝側は勝つと 1.18倍、奴隷側は勝つと 4.7倍。相手は、5回に1回の割合で、特別なカードを出します。",
-    opts: [{ key: "a", label: "陣営", base: 0, values: ["皇帝側", "奴隷側"] },
-           { key: "b", label: "出すカード", base: 0, values: ["特別なカード（皇帝／奴隷）", "市民"] }] },
-  { id: "hana", name: "花札", a0: 0, note: "おいちょかぶ。札2枚の数の合計の「一の位」が大きいほうが勝ち（同点は親の勝ち）。勝つと 2.1倍。", opts: [] },
-  { id: "bj", name: "ブラックジャック", a0: 16, note: "「いくつ以上になったら止めるか」を先に決める、おまかせ方式。ディーラーは17以上で止まります。勝つと 2倍、ブラックジャックは 2.5倍。",
-    opts: [{ key: "a", label: "止める数", base: 12, values: ["12", "13", "14", "15", "16", "17", "18", "19", "20"] }] },
+  { id: "slot", name: "パチスロ", a0: 0, note: "ボタンを押すだけ。3つそろうと 35倍、2つそろうと 2.6倍。", opts: [] },
+  { id: "ecard", name: "Eカード", a0: 0, note: "1回勝負。特別なカードを出します。皇帝側は勝つと 1.31倍（勝ちやすい）、奴隷側は勝つと 5.25倍（大穴）。",
+    opts: [{ key: "a", label: "どっち側？", base: 0, values: ["皇帝側", "奴隷側"] }] },
+  { id: "hana", name: "花札", a0: 0, note: "おいちょかぶ。札2枚の数の合計の「一の位」が、親より大きければ勝ち。勝つと 2.33倍。", opts: [] },
+  { id: "bj", name: "ブラックジャック", a0: 16, note: "ボタンを押すだけ。16以上になるまで、自動でカードを引きます。ディーラーは17以上で止まります。勝つと 2.25倍、ブラックジャックは 2.75倍。", opts: [] },
 ];
 
 function bjHand(s, base, lim) {
@@ -2089,7 +2090,7 @@ function casinoPage() {
   const tabs = h("div", { class: "mtabs" });
   const info = h("div", { class: "box" });
   const result = h("div", { class: "box result", "aria-live": "polite" }, h("span", { class: "muted" }, "ゲームを選んで、掛け金を決めて、勝負しましょう。"));
-  const go = h("button", { onclick: () => play() }, "勝負！");
+  const go = h("button", { class: "big", onclick: () => play() }, "勝負！");
 
   function chooseGame(id) {
     gid = id; const def = GAME_DEFS.find((g) => g.id === id);
@@ -2130,14 +2131,19 @@ function casinoPage() {
     } finally { busy = false; setTimeout(() => { go.disabled = false; }, 3000); }
   }
 
-  const quick = [100, 1000, 10000, MAX_BET].map((v) => h("button", { type: "button", class: "ghost sm", onclick: () => { amt.value = String(v); } }, fmtN(v)));
-  quick.push(h("button", { type: "button", class: "ghost sm", onclick: () => { amt.value = String(Math.max(1, Math.min(MAX_BET, wallet ? wallet.balance : 1))); } }, "上限まで"));
+  // 掛け金は、ボタンで選ぶ（数字を直接入れてもよい）
+  const chips = h("div", { class: "optrow" });
+  const showChips = () => chips.replaceChildren(...[100, 500, 1000, 5000, 10000, 50000, MAX_BET].map((v) =>
+    h("button", { type: "button", class: "seg" + (Number(amt.value) === v ? " on" : ""), onclick: () => { amt.value = String(v); showChips(); } }, fmtN(v))),
+    h("button", { type: "button", class: "seg", onclick: () => { amt.value = String(Math.max(1, Math.min(MAX_BET, wallet ? wallet.balance : 1))); showChips(); } }, "全額（上限まで）"));
+  amt.addEventListener("input", showChips);
+  showChips();
   view.replaceChildren(h("h1", {}, "ゲーム"), gameTabs("casino"),
     h("div", { class: "box" }, h("div", {}, "ポイント残高: ", bal, "　　掛け金の上限: ", fmtN(MAX_BET) + "pt")),
     tabs, info,
-    blocked() ? banBanner() : h("div", { class: "box" }, h("label", {}, "掛け金（pt）", amt), h("div", { class: "optrow" }, quick), go),
+    blocked() ? banBanner() : h("div", { class: "box" }, h("b", {}, "掛け金"), chips, h("label", {}, "ほかの金額（pt）", amt), h("div", { style: "margin-top:10px" }, go)),
     result,
-    h("p", { class: "muted" }, "勝ち負けは、サーバーが決める時刻から計算されます。どのゲームも、長く遊ぶとポイントは少しずつ減るように作られています。遊びすぎに注意してください。"));
+    h("p", { class: "muted" }, "勝ち負けは、サーバーが決める時刻から計算されます。どのゲームも、平均すると、ポイントが少しずつ増えるように作られています（運しだいで、減ることもあります）。"));
   renderGame();
   settleOld().catch(() => {});
 }
@@ -2169,11 +2175,11 @@ function rankPage() {
 
 /* ----- 株 ----- */
 const STOCKS = [
-  { sym: "FOCS", name: "focusCHAT商事", p0: 100000 },
-  { sym: "NEKO", name: "ねこ運輸", p0: 50000 },
-  { sym: "KOME", name: "こめ農協", p0: 30000 },
-  { sym: "GAME", name: "ゲーム工房", p0: 80000 },
-  { sym: "SORA", name: "そら航空", p0: 200000 },
+  { sym: "FOCS", name: "focusCHAT商事", p0: 10000 },   // 100.00pt
+  { sym: "NEKO", name: "ねこ運輸", p0: 5000 },          // 50.00pt
+  { sym: "KOME", name: "こめ農協", p0: 3000 },          // 30.00pt
+  { sym: "GAME", name: "ゲーム工房", p0: 8000 },        // 80.00pt
+  { sym: "SORA", name: "そら航空", p0: 20000 },         // 200.00pt
 ];
 const fmtP = (c) => (Number(c) / 100).toLocaleString("ja-JP", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 const buyCost = (p, q) => Math.floor((p * q * 101 + 9999) / 10000);   // 買い：1%上乗せ
@@ -2190,7 +2196,15 @@ function stockPage() {
   const markets = new Map(), qtys = new Map(), have = new Set(), cards = new Map();
   const bal = h("b", {});
   const grid = h("div");
-  const updateAll = () => cards.forEach((c) => c.update());
+  // 困ったときのための、状況の表示（読み込めた銘柄の数、最後のエラー）
+  const diagLine = h("div", { class: "muted" });
+  const errNote = { text: "" };
+  const note = (phase, sym, e) => { errNote.text = phase + (sym ? " " + sym : "") + ": " + (e.code || e.message) + "（" + new Date().toLocaleTimeString("ja-JP") + "）"; showDiag(); };
+  function showDiag() {
+    const pend = [...markets].filter(([, m]) => m.pendingAt).map(([k]) => k);
+    diagLine.textContent = "状況: 銘柄 " + markets.size + "/" + STOCKS.length + " を読み込み済み" + (pend.length ? " ／ 更新待ち: " + pend.join("、") : "") + (errNote.text ? " ／ 最後のエラー: " + errNote.text : "");
+  }
+  const updateAll = () => { cards.forEach((c) => c.update()); showDiag(); };
   marketHook = () => { bal.textContent = wallet ? fmtN(wallet.balance) + "pt" : "…"; updateAll(); };
   marketHook();
 
@@ -2222,7 +2236,7 @@ function stockPage() {
     const qty = h("input", { type: "number", min: "1", max: "100000", step: "1", value: "1", "aria-label": st.name + "の株数" });
     const run = async (side) => {
       try { const t = await trade(st.sym, side, Number(qty.value)); notify((side === "buy" ? "買いました（-" : "売りました（+") + fmtN(t) + "pt）", true); }
-      catch (e) { notify(e.code === "permission-denied" ? "取引できませんでした。価格が更新された、倒産した銘柄、ポイント不足などの可能性があります。" : (e.message || "失敗しました。")); }
+      catch (e) { note("取引", st.sym, e); notify(e.code === "permission-denied" ? "取引できませんでした（" + e.code + "）。価格が更新された、倒産した銘柄、ポイント不足などの可能性があります。もう一度お試しください。" : (e.message || "失敗しました。")); }
     };
     const buy = h("button", { onclick: () => run("buy") }, "買う"), sell = h("button", { class: "ghost", onclick: () => run("sell") }, "売る");
     const node = h("div", { class: "box stockcard" },
@@ -2250,35 +2264,41 @@ function stockPage() {
   }
   STOCKS.forEach((st) => { const c = makeCard(st); cards.set(st.sym, c); grid.append(c.node); c.update(); });
 
-  // 価格の更新：5分たっていたら、誰かのブラウザが「開始」→「完了」を行う（値動きは、開始した時刻から決まる）
+  // 価格の更新：2分たっていたら、誰かのブラウザが「開始」→「完了」を行う（値動きは、開始した時刻から決まる）
   const ticking = new Set();
   async function tick() {
     for (const [sym, m] of markets) {
       if (ticking.has(sym)) continue;
       const ref = doc(db, "market", sym);
+      let phase = "";
       try {
         if (m.pendingAt) {
-          ticking.add(sym);
+          phase = "更新の完了"; ticking.add(sym);
           const ts = m.pendingAt, np = Number(G.nextPrice(BI(m.p), BI(ts.seconds), BI(ts.nanoseconds)));
           await updateDoc(ref, { p: np, n: m.n + 1, lastAt: ts, pendingAt: null, hist: [m.p, ...m.hist.slice(0, 23)] });
         } else if (Date.now() >= m.lastAt.toMillis() + TICK_MS + 1500 && !blocked()) {
-          ticking.add(sym);
+          phase = "更新の開始"; ticking.add(sym);
           await updateDoc(ref, { pendingAt: serverTimestamp() });
         }
-      } catch { /* ほかの人が先に更新した。気にしなくてよい */ }
+      } catch (e) { note(phase, sym, e); }   // ほかの人と同時に押したときも、ここに来る（問題ない）
       finally { ticking.delete(sym); }
     }
   }
-  let seeded = false;
+  // まだない銘柄は、最初の価格で作る（最初の更新がすぐできるよう、前回の更新を「2分と少し前」にしておく）
+  const seedTried = new Set();
+  function seedMissing() {
+    STOCKS.filter((st) => !markets.has(st.sym) && !seedTried.has(st.sym)).forEach((st) => {
+      seedTried.add(st.sym);
+      setDoc(doc(db, "market", st.sym), { p: st.p0, n: 0, lastAt: new Date(Date.now() - TICK_MS - 60000), pendingAt: null, hist: Array(24).fill(st.p0) })
+        .catch((e) => note("銘柄の作成", st.sym, e));
+    });
+  }
   const u1 = onSnapshot(collection(db, "market"), (snap) => {
+    markets.clear();
     snap.docs.forEach((d) => markets.set(d.id, d.data(snapOpt)));
-    if (!seeded) {   // まだない銘柄は、最初の価格で作る
-      seeded = true;
-      STOCKS.filter((st) => !markets.has(st.sym)).forEach((st) =>
-        setDoc(doc(db, "market", st.sym), { p: st.p0, n: 0, lastAt: serverTimestamp(), pendingAt: null, hist: Array(24).fill(st.p0) }).catch(() => {}));
-    }
+    if (!snap.metadata.fromCache) seedMissing();
     updateAll();
-  }, (e) => { grid.replaceChildren(h("p", { class: "err" }, "読み込みエラー: " + e.code)); });
+  }, (e) => { note("読み込み", "", e); grid.replaceChildren(h("p", { class: "err" }, "読み込みエラー: " + e.code)); });
   const u2 = onSnapshot(query(collection(db, "positions"), where("uid", "==", user.uid)), (snap) => {
     qtys.clear(); have.clear();
     snap.docs.forEach((d) => { const x = d.data(); qtys.set(x.sym, x.qty); have.add(x.sym); });
@@ -2289,7 +2309,20 @@ function stockPage() {
 
   view.replaceChildren(h("h1", {}, "ゲーム"), gameTabs("stock"),
     h("div", { class: "box" }, h("div", {}, "ポイント残高: ", bal),
-      h("p", { class: "muted" }, "株価は、5分ごとに、1〜2%、上がるか下がるかします（ランダム）。売買には、手数料が1%かかります（買いは+1%、売りは-1%）。株価が1ポイント近くまで下がると「倒産」して、買えなくなります。")),
+      h("p", { class: "muted" }, "株価は、2分ごとに、1〜2%、上がるか下がるかします（ランダム）。このページを誰かが開いている間だけ、動きます。売買には、手数料が1%かかります（買いは+1%、売りは-1%）。株価が1.5ポイントより下がると「倒産」して、買えなくなります。"),
+      h("div", { class: "row", style: "flex-wrap:wrap;align-items:center" },
+        h("button", { class: "ghost sm", onclick: async () => { await tick(); showDiag(); notify("価格の更新を試しました。", true); } }, "いま、価格の更新を試す"),
+        me.owner ? h("button", { class: "danger sm", onclick: async () => {
+          if (!(await askConfirm("すべての株価を、最初の価格に戻します（持ち株は、そのまま残ります）。よろしいですか？"))) return;
+          try {
+            const b = writeBatch(db);
+            STOCKS.forEach((st) => b.delete(doc(db, "market", st.sym)));
+            await b.commit();
+            seedTried.clear(); setTimeout(seedMissing, 800);
+            notify("株価を、最初の価格に戻しました。", true);
+          } catch (e) { note("リセット", "", e); notify("リセットできませんでした: " + (e.code || e.message)); }
+        } }, "株価を最初に戻す（オーナー）") : null),
+      diagLine),
     grid);
 }
 
