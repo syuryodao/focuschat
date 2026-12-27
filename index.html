@@ -1,5 +1,598 @@
 <!doctype html>
+<!--
+=====================================================================
+ focusCHAT  ／  このファイル1つで動きます
+=====================================================================
+【Firestoreのルール】
+ Firebaseコンソール →「Database と Storage」→ Firestore Database →「ルール」タブ。
+ 最初から書いてある文字を全部消し、下の RULES_BEGIN と RULES_END の「間」だけを
+ コピーして貼り、「公開」を押してください。（この2行自体は貼りません）
 
+RULES_BEGIN
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===== 共通の判定 =====
+    // このアプリで作られたアカウント（ID@focuschat.example.com）だけをログイン済みとみなす
+    function signedIn() {
+      return request.auth != null
+        && request.auth.token.email.matches('[a-z0-9_]{3,20}@focuschat[.]example[.]com');
+    }
+    function myUname() { return request.auth.token.email.split('@')[0]; }
+
+    // オーナー = Firestore の config/owner に書いてある「UID」と一致するアカウント。
+    // 最初にユーザーID「syuryo」でログインしたアカウントのUIDが、自動で登録される（最初の1回だけ）。
+    // 登録後はUIDで固定されるので、IDを取られても、アカウントを消して作り直されても、なりすませない
+    function ownerUid() { return get(/databases/$(database)/documents/config/owner).data.uid; }
+    function isOwner() { return signedIn() && request.auth.uid == ownerUid(); }
+    function isAdmin() { return signedIn() && exists(/databases/$(database)/documents/roles/$(request.auth.uid)); }
+    function isStaff() { return isOwner() || isAdmin(); }
+    function isMod() { return signedIn() && exists(/databases/$(database)/documents/mods/$(request.auth.uid)); }
+    // スレッドのロック・削除ができる人（owner / admin / モデレーター）
+    function canModerate() { return isStaff() || isMod(); }
+
+    // DMの部屋ID「小さいID:大きいID」に、自分が含まれているか
+    function inPair(pair) {
+      return signedIn() && pair.split(':').size() == 2
+        && pair.split(':')[0] != pair.split(':')[1]
+        && myUname() in pair.split(':');
+    }
+
+    function isBanned() { return exists(/databases/$(database)/documents/bans/$(request.auth.uid)); }
+    // 書き込める人（オーナーはBANの対象外）
+    function canWrite() { return signedIn() && (isOwner() || !isBanned()); }
+    // 自分のIDを偽らない（なりすまし防止）
+    function mine() { return request.resource.data.authorId == request.auth.uid && request.resource.data.uname == myUname(); }
+
+    // [ポイント／マーケット用]
+    // 日本時間での「日付番号」（0時で切り替わる）
+    function dayOf(t) { return math.floor((t.toMillis() + 32400000) / 86400000); }
+    // この購入記録(purchases/tx)が、同じ書き込みの中で新しく作られる
+    function txNew(tx) {
+      return !exists(/databases/$(database)/documents/purchases/$(tx))
+        && existsAfter(/databases/$(database)/documents/purchases/$(tx));
+    }
+    // 購入の記録が正しいか：商品が売り切れになり、買い手の残高がちょうど価格ぶん減り、売り手の残高がちょうど価格ぶん増える
+    function purchaseOk(itemId) {
+      let p = request.resource.data;
+      let item = get(/databases/$(database)/documents/items/$(itemId)).data;
+      let itemAfter = getAfter(/databases/$(database)/documents/items/$(itemId)).data;
+      let bw = get(/databases/$(database)/documents/wallets/$(p.buyerId)).data;
+      let bwAfter = getAfter(/databases/$(database)/documents/wallets/$(p.buyerId)).data;
+      let sw = get(/databases/$(database)/documents/wallets/$(p.sellerId)).data;
+      let swAfter = getAfter(/databases/$(database)/documents/wallets/$(p.sellerId)).data;
+      return p.sellerId != request.auth.uid
+        && item.status == 'selling' && item.sellerId == p.sellerId && item.price == p.price
+        && itemAfter.status == 'sold' && itemAfter.buyerId == request.auth.uid
+        && bwAfter.balance == bw.balance - p.price && bwAfter.balance >= 0 && bwAfter.lastTx == itemId
+        && swAfter.balance == sw.balance + p.price && swAfter.lastTx == itemId;
+    }
+    // 支払う側の財布の更新
+    function payOk(uid) {
+      let tx = request.resource.data.lastTx;
+      let p = getAfter(/databases/$(database)/documents/purchases/$(tx)).data;
+      return txNew(tx) && p.buyerId == uid
+        && request.resource.data.balance == resource.data.balance - p.price
+        && request.resource.data.balance >= 0;
+    }
+    // 代金を受け取る側の財布の更新（買った人が書き込む）
+    function receiveOk(uid) {
+      let tx = request.resource.data.lastTx;
+      let p = getAfter(/databases/$(database)/documents/purchases/$(tx)).data;
+      return txNew(tx) && p.sellerId == uid && p.buyerId == request.auth.uid
+        && request.resource.data.balance == resource.data.balance + p.price;
+    }
+
+    // [勝ち負け・株価の計算式（ブラウザの画面と同じ式）]
+    function mix(x) { return (x * x + 12345) % 2147483647; }
+    function sd(sec, nano) { return (sec * 1000000 + math.floor((nano) / (1000))) % 2147483647; }
+    function rn(s, k, n) { return mix(mix(s + 7919 * (k + 1)) + 104729 * (k + 1)) % n; }
+
+    function payChohan(s, a, amt) { return ((rn(s, 0, 6) + rn(s, 1, 6)) % 2 == a) ? math.floor((amt * 21) / (10)) : 0; }
+
+    function rpsRes(d, amt) { return d == 1 ? math.floor((amt * 215) / (100)) : (d == 0 ? amt : 0); }
+    function payRps(s, a, amt) { return rpsRes((rn(s, 0, 3) - a + 3) % 3, amt); }
+
+    function slotRes(x, y, z, amt) { return (x == y && y == z) ? amt * 35 : ((x == y || y == z || x == z) ? math.floor((amt * 26) / (10)) : 0); }
+    function paySlot(s, amt) { return slotRes(rn(s, 0, 10), rn(s, 1, 10), rn(s, 2, 10), amt); }
+
+    function ecardRes(sp, a, b, amt) { return a == 0 ? (b == 0 ? (sp ? 0 : math.floor((amt * 131) / (100))) : (sp ? math.floor((amt * 131) / (100)) : 0)) : ((b == 0 && sp) ? math.floor((amt * 525) / (100)) : 0); }
+    function payEcard(s, a, b, amt) { return ecardRes(rn(s, 0, 5) == 0, a, b, amt); }
+
+    function hanaRes(p, d, amt) { return p > d ? math.floor((amt * 233) / (100)) : 0; }
+    function payHana(s, amt) { return hanaRes((rn(s, 0, 10) + rn(s, 1, 10) + 2) % 10, (rn(s, 2, 10) + rn(s, 3, 10) + 2) % 10, amt); }
+
+    function val(c) { return c > 10 ? 10 : c; }
+    function ace(c) { return c == 1 ? 1 : 0; }
+    function bjBest(h, a) { return (a > 0 && h + 10 <= 21) ? h + 10 : h; }
+    function bjTot(n, c0, c1, c2, c3) { return bjBest(val(c0) + val(c1) + (n > 2 ? val(c2) : 0) + (n > 3 ? val(c3) : 0), ace(c0) + ace(c1) + (n > 2 ? ace(c2) : 0) + (n > 3 ? ace(c3) : 0)); }
+    function bjEnc(lim, t2, t3, t4) { return (t2 == 21 ? 100 : 0) + (t2 >= lim ? t2 : (t3 >= lim ? t3 : t4)); }
+    function bjFinal(lim, c0, c1, c2, c3) { return bjEnc(lim, bjTot(2, c0, c1, c2, c3), bjTot(3, c0, c1, c2, c3), bjTot(4, c0, c1, c2, c3)); }
+    function bjRes(pe, de, amt) { return pe >= 100 ? (de >= 100 ? amt : math.floor((amt * 275) / (100))) : (de >= 100 ? 0 : (pe % 100 > 21 ? 0 : (de % 100 > 21 ? math.floor((amt * 225) / (100)) : (pe % 100 > de % 100 ? math.floor((amt * 225) / (100)) : (pe % 100 == de % 100 ? amt : 0))))); }
+    function payBj(s, lim, amt) { return bjRes(bjFinal(lim, rn(s, 0, 13) + 1, rn(s, 1, 13) + 1, rn(s, 2, 13) + 1, rn(s, 3, 13) + 1), bjFinal(17, rn(s, 4, 13) + 1, rn(s, 5, 13) + 1, rn(s, 6, 13) + 1, rn(s, 7, 13) + 1), amt); }
+
+    function payout(g, a, b, amt, s) { return g == 'chohan' ? payChohan(s, a, amt) : (g == 'rps' ? payRps(s, a, amt) : (g == 'slot' ? paySlot(s, amt) : (g == 'ecard' ? payEcard(s, a, b, amt) : (g == 'hana' ? payHana(s, amt) : (g == 'bj' ? payBj(s, a, amt) : 0))))); }
+
+    function mag(s) { return 100 + rn(s, 0, 101); }
+    function fac(s) { return rn(s, 1, 2) == 1 ? 10000 + mag(s) : 10000 - mag(s); }
+    function clampP(x) { return x < 100 ? 100 : (x > 100000000 ? 100000000 : x); }
+    function nextPrice(p, sec, nano) { return clampP(math.floor((p * fac(sd(sec, nano))) / (10000))); }
+
+    // [カジノ・株・VIP 用]
+    // 勝ち負けは、賭けた時刻（サーバーが決める）から、下の式だけで決まる。ブラウザが勝手に決めることはできない
+    function choiceOk(g, a, b) {
+      return (g == 'chohan' && (a == 0 || a == 1) && b == 0)
+        || (g == 'rps' && a >= 0 && a <= 2 && b == 0)
+        || (g == 'slot' && a == 0 && b == 0)
+        || (g == 'ecard' && (a == 0 || a == 1) && (b == 0 || b == 1))
+        || (g == 'hana' && a == 0 && b == 0)
+        || (g == 'bj' && a >= 12 && a <= 20 && b == 0);
+    }
+    // 賭けた側の財布の更新：掛け金ぶんだけ減る。賭けは3秒に1回まで
+    function betPlaced(uid) {
+      let id = request.resource.data.lastBet;
+      let b = getAfter(/databases/$(database)/documents/bets/$(id)).data;
+      return !exists(/databases/$(database)/documents/bets/$(id))
+        && b.uid == uid && b.settled == false
+        && request.resource.data.balance == resource.data.balance - b.amount
+        && request.resource.data.balance >= 0
+        && request.resource.data.lastBetAt == request.time
+        && (!('lastBetAt' in resource.data) || request.time >= resource.data.lastBetAt + duration.value(3, 's'));
+    }
+    // 精算：受け取れるのは、賭けた時刻から計算した払い戻しぴったり。1つの賭けは1回だけ
+    function betSettled(uid) {
+      let id = request.resource.data.lastSettle;
+      let before = get(/databases/$(database)/documents/bets/$(id)).data;
+      let after = getAfter(/databases/$(database)/documents/bets/$(id)).data;
+      let pay = payout(before.game, before.a, before.b, before.amount, sd(before.at.seconds(), before.at.nanos()));
+      return before.uid == uid && before.settled == false && after.settled == true
+        && request.resource.data.balance == resource.data.balance + pay
+        && request.resource.data.get('wins', 0) == resource.data.get('wins', 0) + (pay > before.amount ? 1 : 0);
+    }
+    // 株：銘柄ごとの最初の価格（小数2桁ぶん×100。10000 = 100.00pt）
+    function p0(sym) {
+      return sym == 'FOCS' ? 10000 : (sym == 'NEKO' ? 5000 : (sym == 'KOME' ? 3000 : (sym == 'GAME' ? 8000 : (sym == 'SORA' ? 20000 : 0))));
+    }
+    // 売買の記録：価格は今の価格ぴったり。更新中は取引できない。買いは1%上乗せ、売りは1%引き。倒産した銘柄は買えない
+    function tradeOk(sym, side, qty, price, total) {
+      let m = get(/databases/$(database)/documents/market/$(sym)).data;
+      return m.pendingAt == null && price == m.p && (side == 'sell' || price >= 150)
+        && total == (side == 'buy' ? math.floor((price * qty * 101 + 9999) / 10000) : math.floor((price * qty * 99) / 10000));
+    }
+    // 売買：財布側の確認（ポイントと株数が、同時にぴったり動く）
+    function tradeWalletOk(uid) {
+      let id = request.resource.data.lastTrade;
+      let t = getAfter(/databases/$(database)/documents/trades/$(id)).data;
+      return !exists(/databases/$(database)/documents/trades/$(id)) && t.uid == uid
+        && request.resource.data.balance == resource.data.balance + (t.side == 'buy' ? 0 - t.total : t.total)
+        && request.resource.data.balance >= 0
+        && getAfter(/databases/$(database)/documents/positions/$(uid + '_' + t.sym)).data.qty
+            == get(/databases/$(database)/documents/positions/$(uid + '_' + t.sym)).data.qty + (t.side == 'buy' ? t.qty : 0 - t.qty)
+        && getAfter(/databases/$(database)/documents/positions/$(uid + '_' + t.sym)).data.qty >= 0
+        && getAfter(/databases/$(database)/documents/positions/$(uid + '_' + t.sym)).data.lastTrade == id;
+    }
+    // 売買：持ち株側の確認
+    function posTradeOk(pid) {
+      let id = request.resource.data.lastTrade;
+      let t = getAfter(/databases/$(database)/documents/trades/$(id)).data;
+      let w = getAfter(/databases/$(database)/documents/wallets/$(request.auth.uid)).data;
+      let w0 = get(/databases/$(database)/documents/wallets/$(request.auth.uid)).data;
+      return !exists(/databases/$(database)/documents/trades/$(id))
+        && t.uid == request.auth.uid && pid == t.uid + '_' + t.sym
+        && request.resource.data.qty == resource.data.qty + (t.side == 'buy' ? t.qty : 0 - t.qty)
+        && request.resource.data.qty >= 0
+        && w.lastTrade == id
+        && w.balance == w0.balance + (t.side == 'buy' ? 0 - t.total : t.total);
+    }
+
+    // ===== 設定（オーナーのUID）=====
+    match /config/{docId} {
+      allow read: if true;
+      // 最初の1回だけ、ユーザーIDが「syuryo」のアカウントが、自分のUIDをオーナーとして登録できる
+      allow create: if docId == 'owner' && signedIn()
+        && request.auth.token.email == 'syuryo@focuschat.example.com'
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.uname == 'syuryo'
+        && request.resource.data.keys().hasOnly(['uid', 'uname']);
+      allow update, delete: if false;   // 登録後は、アプリから変更・削除できない（Firebaseコンソールからだけ変更できる）
+    }
+
+    // ===== ユーザー情報（表示名・ID）=====
+    match /users/{uid} {
+      allow read: if signedIn();
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.uname == myUname()
+        && request.resource.data.name is string && request.resource.data.name.size() <= 20
+        && request.resource.data.keys().hasOnly(['uname', 'name', 'updatedAt']);
+      allow delete: if signedIn() && request.auth.uid == uid;   // 自分のプロフィールだけ削除できる
+    }
+
+    // ===== 権限(admin) =====
+    match /roles/{uid} {
+      allow read: if true;   // バッジ表示のため誰でも読める（中身はIDと日時だけ）
+      allow create, update, delete: if isOwner();   // adminの任命・解任はオーナーだけ
+    }
+
+    // ===== モデレーター（スレッドのロック・削除だけできる）=====
+    match /mods/{uid} {
+      allow read: if true;   // バッジ表示のため誰でも読める（中身はIDと日時だけ）
+      allow create, update, delete: if isOwner();   // 任命・解任はオーナーだけ
+    }
+
+    // ===== BAN =====
+    match /bans/{uid} {
+      allow get: if isStaff() || (signedIn() && request.auth.uid == uid);
+      allow list: if isStaff();
+      allow create: if request.resource.data.keys().hasOnly(['uname', 'name', 'by', 'at'])
+        && ((isOwner() && uid != request.auth.uid)
+          || (isAdmin() && uid != request.auth.uid && uid != ownerUid()
+              && !exists(/databases/$(database)/documents/roles/$(uid))));   // adminは、オーナー・他のadmin・自分をBANできない
+      allow delete: if isStaff();
+    }
+
+    // ===== 掲示板スレッド =====
+    match /threads/{threadId} {
+      allow read: if true;
+      allow create: if canWrite() && mine()
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 60
+        && request.resource.data.get('locked', false) == false
+        && request.resource.data.get('pinned', false) == false;
+      allow update: if
+        // 書き込みによる更新（レス数+1・最終時刻）。ロック中はstaff以外不可
+        (canWrite()
+          && (isStaff() || !resource.data.get('locked', false))
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastPostAt', 'postCount'])
+          && request.resource.data.postCount == resource.data.postCount + 1)
+        // ロック／解除は owner・admin・モデレーター
+        || (canModerate()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['locked'])
+          && request.resource.data.locked is bool)
+        // 固定／解除はオーナーだけ
+        || (isOwner()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pinned'])
+          && request.resource.data.pinned is bool);
+      allow delete: if canModerate();
+
+      match /posts/{postId} {
+        allow read: if true;
+        allow create: if canWrite() && mine()
+          && request.resource.data.body is string
+          && request.resource.data.body.size() > 0
+          && request.resource.data.body.size() <= 200
+          && (isStaff() || !getAfter(/databases/$(database)/documents/threads/$(threadId)).data.get('locked', false))
+          // 画像つきの書き込み：画像のIDは書き込みのIDと同じで、同じ書き込みの中で画像も保存される
+          && (!('img' in request.resource.data)
+              || (request.resource.data.img == postId && existsAfter(/databases/$(database)/documents/images/$(postId))));
+        allow delete: if canModerate();
+      }
+    }
+
+    // ===== フレンド（申請 → 承認）=====
+    match /friends/{pair} {
+      allow get: if inPair(pair);
+      allow list: if signedIn() && myUname() in resource.data.members;
+      allow create: if inPair(pair) && canWrite()
+        && request.resource.data.keys().hasOnly(['members', 'requester', 'status', 'at'])
+        && request.resource.data.members.size() == 2
+        && request.resource.data.members.hasAll(pair.split(':'))
+        && request.resource.data.requester == myUname()
+        && request.resource.data.status == 'pending';
+      // 承認できるのは、申請を受けた側だけ
+      allow update: if inPair(pair)
+        && resource.data.status == 'pending'
+        && resource.data.requester != myUname()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+        && request.resource.data.status == 'accepted';
+      allow delete: if inPair(pair);   // 解除・拒否・申請の取り消し
+    }
+
+    // ===== DM（当事者の2人だけが読み書きできる。管理者も読めない）=====
+    match /dms/{pair} {
+      allow get: if inPair(pair);
+      allow list: if signedIn() && myUname() in resource.data.members;   // 自分が当事者のDMだけ一覧できる
+      allow create: if inPair(pair) && canWrite()
+        && request.resource.data.keys().hasOnly(['members', 'lastText', 'lastAt', 'lastBy', 'seen'])
+        && request.resource.data.members.size() == 2
+        && request.resource.data.members.hasAll(pair.split(':'))
+        && request.resource.data.lastBy == myUname()
+        && request.resource.data.lastText is string && request.resource.data.lastText.size() <= 60;
+      allow update: if inPair(pair)
+        && request.resource.data.members == resource.data.members
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastText', 'lastAt', 'lastBy', 'seen'])
+        && request.resource.data.get('seen', {}).diff(resource.data.get('seen', {})).affectedKeys().hasOnly([myUname()])
+        && request.resource.data.lastText.size() <= 60
+        && (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['seen'])      // 既読の更新
+            || (canWrite() && request.resource.data.lastBy == myUname()));                    // 送信
+      match /messages/{msgId} {
+        allow read: if inPair(pair);
+        allow create: if inPair(pair) && canWrite()
+          && request.resource.data.uname == myUname()
+          && request.resource.data.keys().hasOnly(['text', 'uname', 'name', 'createdAt'])
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 200;
+        allow delete: if inPair(pair) && resource.data.uname == myUname();   // 自分のメッセージだけ消せる
+      }
+    }
+
+    // ===== ポイントの財布（ログイン中なら誰でも読める。ランキングのため）=====
+    // ポイントが増えるのは、次のときだけ：①はじめて財布を作る+50 ②1日1回のログインボーナス+10
+    // ③商品が売れた代金 ④カジノの払い戻し ⑤株を売った代金 ⑥オーナーが変更したとき
+    match /wallets/{uid} {
+      allow read: if signedIn();
+      allow create: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['balance', 'lastClaimAt', 'uname', 'name'])
+        && request.resource.data.balance == 50
+        && request.resource.data.lastClaimAt == request.time
+        && request.resource.data.uname == myUname()
+        && request.resource.data.name is string && request.resource.data.name.size() <= 20;
+      allow update:
+        // ログインボーナス（日本時間で1日1回）
+        if (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'lastClaimAt'])
+            && request.resource.data.balance == resource.data.balance + 10
+            && request.resource.data.lastClaimAt == request.time
+            && dayOf(request.time) > dayOf(resource.data.lastClaimAt)
+            && canWrite())
+        // 購入：支払う側
+        || (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'lastTx'])
+            && payOk(uid))
+        // 購入：代金を受け取る側（買った人が、同じ書き込みの中で更新する）
+        || (signedIn() && request.auth.uid != uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'lastTx'])
+            && receiveOk(uid))
+        // カジノ：賭ける
+        || (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'lastBet', 'lastBetAt'])
+            && betPlaced(uid))
+        // カジノ：精算する
+        || (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'lastSettle', 'wins'])
+            && betSettled(uid))
+        // 株：売り買い
+        || (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance', 'lastTrade'])
+            && tradeWalletOk(uid))
+        // 表示名・ID（ランキングに出す名前）
+        || (signedIn() && request.auth.uid == uid
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uname', 'name'])
+            && request.resource.data.uname == myUname()
+            && request.resource.data.name is string && request.resource.data.name.size() <= 20)
+        // オーナー：誰のポイントでも、自由に変えられる（0以上、999,999,999,999,999まで）
+        || (isOwner()
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['balance'])
+            && request.resource.data.balance is int
+            && request.resource.data.balance >= 0 && request.resource.data.balance <= 999999999999999);
+    }
+
+    // ===== 購入の記録（商品ごとに1回だけ作れる）=====
+    match /purchases/{itemId} {
+      allow get: if signedIn() && (resource.data.buyerId == request.auth.uid || resource.data.sellerId == request.auth.uid || isStaff());
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['buyerId', 'sellerId', 'price', 'at'])
+        && request.resource.data.buyerId == request.auth.uid
+        && purchaseOk(itemId);
+    }
+
+    // ===== マーケットの商品（URLは入っていない。URLは itemSecrets に別に保存）=====
+    match /items/{itemId} {
+      allow read: if signedIn();
+      allow create: if canWrite()
+        && exists(/databases/$(database)/documents/wallets/$(request.auth.uid))
+        && request.resource.data.keys().hasOnly(['sellerId', 'sellerUname', 'sellerName', 'title', 'desc', 'price', 'status', 'createdAt'])
+        && request.resource.data.sellerId == request.auth.uid
+        && request.resource.data.sellerUname == myUname()
+        && request.resource.data.sellerName is string && request.resource.data.sellerName.size() <= 20
+        && request.resource.data.status == 'selling'
+        && request.resource.data.price is int && request.resource.data.price >= 1 && request.resource.data.price <= 999999999999
+        && request.resource.data.title is string && request.resource.data.title.size() > 0 && request.resource.data.title.size() <= 40
+        && request.resource.data.desc is string && request.resource.data.desc.size() <= 200
+        && request.resource.data.createdAt == request.time
+        && existsAfter(/databases/$(database)/documents/itemSecrets/$(itemId))
+        && getAfter(/databases/$(database)/documents/itemSecrets/$(itemId)).data.sellerId == request.auth.uid;
+      // 売れた状態にできるのは、同じ書き込みの中で購入の記録が作られるときだけ
+      allow update: if canWrite()
+        && request.auth.uid != resource.data.sellerId
+        && resource.data.status == 'selling'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'buyerId', 'buyerUname', 'soldAt'])
+        && request.resource.data.status == 'sold'
+        && request.resource.data.buyerId == request.auth.uid
+        && request.resource.data.buyerUname == myUname()
+        && request.resource.data.soldAt == request.time
+        && txNew(itemId);
+      // 取り下げられるのは、売れる前の出品者だけ。管理者は、いつでも削除できる
+      allow delete: if signedIn() && ((request.auth.uid == resource.data.sellerId && resource.data.status == 'selling') || isStaff());
+    }
+
+    // ===== 売るURL（出品者・購入者・管理者だけが読める）=====
+    match /itemSecrets/{itemId} {
+      allow get: if signedIn() && (resource.data.sellerId == request.auth.uid || isStaff()
+        || get(/databases/$(database)/documents/items/$(itemId)).data.get('buyerId', '') == request.auth.uid);
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['sellerId', 'url'])
+        && request.resource.data.sellerId == request.auth.uid
+        && request.resource.data.url is string && request.resource.data.url.size() <= 300
+        && request.resource.data.url.matches('https://[^ ]+')
+        && existsAfter(/databases/$(database)/documents/items/$(itemId))
+        && getAfter(/databases/$(database)/documents/items/$(itemId)).data.sellerId == request.auth.uid;
+      allow delete: if signedIn() && ((resource.data.sellerId == request.auth.uid
+          && get(/databases/$(database)/documents/items/$(itemId)).data.status == 'selling') || isStaff());
+    }
+
+    // ===== カジノの賭け（勝ち負けは、賭けた時刻から決まる）=====
+    match /bets/{betId} {
+      allow get: if signedIn() && resource.data.uid == request.auth.uid;
+      allow list: if signedIn() && resource.data.uid == request.auth.uid;
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['uid', 'game', 'a', 'b', 'amount', 'at', 'settled'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.settled == false
+        && request.resource.data.at == request.time
+        && request.resource.data.amount is int && request.resource.data.amount >= 1 && request.resource.data.amount <= 100000
+        && request.resource.data.a is int && request.resource.data.b is int
+        && choiceOk(request.resource.data.game, request.resource.data.a, request.resource.data.b)
+        && getAfter(/databases/$(database)/documents/wallets/$(request.auth.uid)).data.lastBet == betId
+        && getAfter(/databases/$(database)/documents/wallets/$(request.auth.uid)).data.balance
+            == get(/databases/$(database)/documents/wallets/$(request.auth.uid)).data.balance - request.resource.data.amount;
+      allow update: if signedIn() && resource.data.uid == request.auth.uid && resource.data.settled == false
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['settled'])
+        && request.resource.data.settled == true;
+    }
+
+    // ===== 株の価格（2分ごとに、1〜2%動く。新しい価格は、決まった式で計算した値だけ）=====
+    match /market/{sym} {
+      allow read: if signedIn();
+      allow create: if canWrite() && p0(sym) > 0
+        && request.resource.data.keys().hasOnly(['p', 'n', 'lastAt', 'pendingAt', 'hist'])
+        && request.resource.data.p == p0(sym) && request.resource.data.n == 0
+        && request.resource.data.lastAt <= request.time && request.resource.data.pendingAt == null
+        && request.resource.data.hist.size() == 24
+        && request.resource.data.hist[0] == p0(sym) && request.resource.data.hist[23] == p0(sym);
+      allow update: if canWrite()
+        && (
+          // ① 更新の開始：前の更新から2分たっていたら、誰でも始められる（開始した時刻が、値動きを決める）
+          (resource.data.pendingAt == null
+            && request.time >= resource.data.lastAt + duration.value(2, 'm')
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['pendingAt'])
+            && request.resource.data.pendingAt == request.time)
+          // ② 更新の完了：新しい価格は、開始した時刻から決まった式で計算した値だけ
+          || (resource.data.pendingAt != null
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['p', 'n', 'lastAt', 'pendingAt', 'hist'])
+            && request.resource.data.p == nextPrice(resource.data.p, resource.data.pendingAt.seconds(), resource.data.pendingAt.nanos())
+            && request.resource.data.n == resource.data.n + 1
+            && request.resource.data.lastAt == resource.data.pendingAt
+            && request.resource.data.pendingAt == null
+            && request.resource.data.hist.size() == 24
+            && request.resource.data.hist[0] == resource.data.p)
+        );
+      allow delete: if isOwner();   // オーナーだけが、株価を最初に戻せる（消すと、画面が、最初の価格で作り直す）
+    }
+
+    // ===== 株の売買の記録（本人だけが読める）=====
+    match /trades/{tid} {
+      allow get: if signedIn() && resource.data.uid == request.auth.uid;
+      allow list: if signedIn() && resource.data.uid == request.auth.uid;
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['uid', 'sym', 'side', 'qty', 'price', 'total', 'at'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.qty is int && request.resource.data.qty >= 1 && request.resource.data.qty <= 100000
+        && (request.resource.data.side == 'buy' || request.resource.data.side == 'sell')
+        && request.resource.data.at == request.time
+        && tradeOk(request.resource.data.sym, request.resource.data.side, request.resource.data.qty,
+                   request.resource.data.price, request.resource.data.total);
+    }
+
+    // ===== 持ち株（本人だけが読める。株数が変わるのは、売買の記録と一緒のときだけ）=====
+    match /positions/{pid} {
+      allow get: if signedIn() && resource.data.uid == request.auth.uid;
+      allow list: if signedIn() && resource.data.uid == request.auth.uid;
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['uid', 'sym', 'qty'])
+        && request.resource.data.uid == request.auth.uid
+        && p0(request.resource.data.sym) > 0
+        && pid == request.auth.uid + '_' + request.resource.data.sym
+        && request.resource.data.qty == 0;
+      allow update: if signedIn() && resource.data.uid == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['qty', 'lastTrade'])
+        && posTradeOk(pid);
+    }
+
+    // ===== VIP（残高が1,000,000ポイントに達したら、無料で加入できる）=====
+    match /vips/{uid} {
+      allow read: if true;   // バッジ表示のため、誰でも読める
+      allow create: if signedIn() && request.auth.uid == uid && canWrite()
+        && request.resource.data.keys().hasOnly(['uname', 'show', 'at'])
+        && request.resource.data.uname == myUname()
+        && request.resource.data.show is bool
+        && request.resource.data.at == request.time
+        && get(/databases/$(database)/documents/wallets/$(uid)).data.balance >= 1000000;
+      // バッジの表示・非表示は、本人がいつでも切り替えられる
+      allow update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['show'])
+        && request.resource.data.show is bool;
+    }
+
+    // ===== 投稿の画像（小さく圧縮したJPEG。書き込み・メッセージと同時にしか作れない）=====
+    match /images/{imgId} {
+      allow get: if true;   // 一覧はできない。IDを知っている画像だけ読める
+      allow create: if canWrite()
+        && request.resource.data.keys().hasOnly(['ownerId', 'kind', 'parent', 'data', 'at'])
+        && request.resource.data.ownerId == request.auth.uid
+        && request.resource.data.data is string && request.resource.data.data.size() <= 400000
+        && request.resource.data.data.matches('data:image/jpeg;base64,.*')
+        && request.resource.data.at == request.time
+        && ((request.resource.data.kind == 'post'
+              && existsAfter(/databases/$(database)/documents/threads/$(request.resource.data.parent)/posts/$(imgId)))
+            || (request.resource.data.kind == 'msg'
+              && existsAfter(/databases/$(database)/documents/rooms/$(request.resource.data.parent)/messages/$(imgId))));
+      allow delete: if signedIn() && (resource.data.ownerId == request.auth.uid || canModerate());
+    }
+
+    // ===== アイコン（128px以下の小さなJPEG。本人だけが設定できる）=====
+    match /icons/{uid} {
+      allow get: if true;
+      allow create, update: if signedIn() && request.auth.uid == uid && canWrite()
+        && request.resource.data.keys().hasOnly(['data', 'at'])
+        && request.resource.data.data is string && request.resource.data.data.size() <= 40000
+        && request.resource.data.data.matches('data:image/jpeg;base64,.*')
+        && request.resource.data.at == request.time;
+      allow delete: if (signedIn() && request.auth.uid == uid) || isStaff();
+    }
+
+    // ===== 公式の部屋（オーナーだけが追加・解除）=====
+    match /officialRooms/{code} {
+      allow read: if signedIn();
+      allow create: if isOwner()
+        && request.resource.data.name is string
+        && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 30
+        && request.resource.data.desc is string && request.resource.data.desc.size() <= 60
+        && request.resource.data.by == myUname()
+        && request.resource.data.keys().hasOnly(['name', 'desc', 'by', 'createdAt']);
+      allow delete: if isOwner();
+    }
+
+    // ===== 自分が参加したオープンチャットの一覧（本人だけが読み書きできる）=====
+    match /userRooms/{uid}/items/{code} {
+      allow read, delete: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['code', 'name', 'official', 'at'])
+        && request.resource.data.code == code
+        && request.resource.data.name is string && request.resource.data.name.size() <= 30
+        && request.resource.data.official is bool;
+    }
+
+    // ===== オープンチャット =====
+    match /rooms/{code} {
+      allow get: if signedIn();
+      allow list: if isStaff();            // 部屋の一覧を見られるのは owner と admin
+      allow create: if canWrite() && mine()
+        && request.resource.data.name is string
+        && request.resource.data.name.size() <= 30;
+      allow delete: if isStaff();
+
+      match /messages/{msgId} {
+        allow read: if signedIn();
+        allow create: if canWrite() && request.resource.data.uid == request.auth.uid
+          && request.resource.data.uname == myUname()
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0
+          && request.resource.data.text.size() <= 200
+          && request.resource.data.get('replyTo', '') is string
+          && request.resource.data.get('replyTo', '').size() <= 40
+          && (!('img' in request.resource.data)
+              || (request.resource.data.img == msgId && existsAfter(/databases/$(database)/documents/images/$(msgId))));
+        allow delete: if isStaff();
+      }
+    }
+  }
+}
+RULES_END
+=====================================================================
+-->
 <html lang="ja">
 <head>
 <meta charset="utf-8">
@@ -124,6 +717,7 @@
   .preview[hidden] { display: none; }
   .preview img { max-height: 80px; border-radius: 6px; }
   .tag.vip { background: linear-gradient(135deg, #ffe27a, #ff9f1a); color: #3a2300; }
+  .tag.vip2 { background: linear-gradient(135deg, #c9b6ff, #6a3df0); color: #fff; }
   input[type=checkbox] { width: auto; margin-right: 6px; }
   label.chk { display: flex; align-items: center; color: var(--ink); font-size: 14px; }
   button.seg { background: transparent; color: var(--ink); border-color: var(--line); padding: 5px 14px; }
@@ -308,6 +902,7 @@ const nameTag = (uname, name, uid) => [
     : h("span", { class: "uid" }, "@" + uname)) : null,
   uname ? roleTag(uname) : null,
   uname ? vipTag(uname) : null,
+  uname ? vip2Tag(uname) : null,
 ];
 // 役割バッジ。管理者・モデレーターの一覧が変わったら、開いている画面のバッジもその場で更新する
 const staffRoles = new Map();   // ユーザーID → { label, cls, src }
@@ -330,7 +925,20 @@ function vipTag(uname) {
   setVipTag(el);
   return el;
 }
-const applyBadges = () => { document.querySelectorAll("[data-rb]").forEach(setRoleTag); document.querySelectorAll("[data-vp]").forEach(setVipTag); };
+// VIP2バッジ（50万ptで購入するか、オーナーが付与する）
+const vip2Users = new Map();   // ユーザーID → バッジを表示するか
+function setVip2Tag(el) { el.hidden = vip2Users.get(el.dataset.v2) !== true; }
+function vip2Tag(uname) {
+  const el = h("span", { class: "tag vip2", "data-v2": uname, hidden: "" }, "VIP2");
+  setVip2Tag(el);
+  return el;
+}
+const applyBadges = () => { document.querySelectorAll("[data-v2]").forEach(setVip2Tag); document.querySelectorAll("[data-rb]").forEach(setRoleTag); document.querySelectorAll("[data-vp]").forEach(setVipTag); };
+onSnapshot(collection(db, "vip2"), (snap) => {
+  vip2Users.clear();
+  snap.docs.forEach((d) => { const v = d.data(); if (v.uname) vip2Users.set(v.uname, v.show === true); });
+  applyBadges();
+}, () => {});
 onSnapshot(collection(db, "vips"), (snap) => {
   vipUsers.clear();
   snap.docs.forEach((d) => { const v = d.data(); if (v.uname) vipUsers.set(v.uname, v.show === true); });
@@ -1101,8 +1709,42 @@ function accountPage() {
     }
   };
   const unsubVip = onSnapshot(vipRef, (d) => { vipData = d.exists() ? d.data() : null; renderVip(); }, () => {});
-  marketHook = renderVip;
-  cleanup = () => { unsubVip(); };
+  // VIP2（50万ptを支払うか、オーナーの付与で加入）
+  const vip2Ref = doc(db, "vip2", user.uid);
+  let vip2Data, vip2Busy = false;   // undefined = 読み込み中
+  const vip2Body = h("div");
+  const buyVip2 = async () => {
+    if (vip2Busy) return;
+    vip2Busy = true;
+    try {
+      if (!(await askConfirm(fmtN(VIP2_PRICE) + "ptを支払って、VIP2に加入しますか？ ポイントは戻りません。"))) return;
+      const b = writeBatch(db);
+      b.update(doc(db, "wallets", user.uid), { balance: increment(-VIP2_PRICE) });
+      b.set(vip2Ref, { uname: uidOf(), show: true, at: serverTimestamp() });
+      await b.commit();
+      notify("VIP2に加入しました！", true);
+    } catch (e) { notify("加入できませんでした: " + e.code); }
+    finally { vip2Busy = false; }
+  };
+  const renderVip2 = () => {
+    if (vip2Data === undefined) { vip2Body.replaceChildren("読み込み中…"); return; }
+    if (!vip2Data) {
+      const bal = wallet ? wallet.balance : 0;
+      const btn = h("button", { onclick: buyVip2 }, fmtN(VIP2_PRICE) + "ptで加入する");
+      btn.disabled = bal < VIP2_PRICE;
+      vip2Body.replaceChildren(h("p", { class: "muted" }, fmtN(VIP2_PRICE) + "ptを支払うと、VIP2に加入できます。（いまの残高: " + fmtN(bal) + "pt）"), btn);
+    } else {
+      const cb = h("input", { type: "checkbox" });
+      cb.checked = vip2Data.show === true;
+      cb.addEventListener("change", () => updateDoc(vip2Ref, { show: cb.checked }).catch((e) => notify("失敗しました: " + e.code)));
+      vip2Body.replaceChildren(h("p", {}, "あなたは、VIP2です。"), h("label", { class: "chk" }, cb, " 名前のとなりに「VIP2」バッジを表示する"));
+    }
+  };
+  const unsubVip2 = onSnapshot(vip2Ref, (d) => { vip2Data = d.exists() ? d.data() : null; renderVip2(); }, () => { vip2Body.replaceChildren("VIP2の情報を読めませんでした。"); });
+  renderVip2();
+  marketHook = () => { renderVip(); renderVip2(); };
+  cleanup = () => { unsubVip(); unsubVip2(); };
+  const vip2Box = h("div", { class: "box" }, h("b", {}, "VIP2"), vip2Body);
   const vipBox = h("div", { class: "box" }, h("b", {}, "VIP"), vipBody);
   const iconBox = h("div", { class: "box" }, h("b", {}, "アイコン"),
     h("div", { class: "row", style: "align-items:center;flex-wrap:wrap" }, bigIcon,
@@ -1133,6 +1775,7 @@ function accountPage() {
       h("button", { onclick: save }, "保存"), msg,
       h("p", { class: "muted" }, "変更した名前は、これからの書き込みに使われます。過去の書き込みの名前は変わりません。")),
     vipBox,
+    vip2Box,
     iconBox,
     ...(diag ? [diag] : []),
     h("details", { class: "box warn" }, h("summary", {}, "アカウントを削除する"),
@@ -1398,6 +2041,7 @@ const RN = (s, k, n) => Number(G.rn(s, BI(k), BI(n)));
 const payoutOf = (game, a, b, amount, ts) => Number(G.payout(game, BI(a), BI(b), BI(amount), seedOf(ts)));
 const MAX_BET = 100000;        // 掛け金の上限
 const VIP_LINE = 1000000;      // VIPに加入できるポイント
+const VIP2_PRICE = 500000;     // VIP2の加入料（ルールの 500000 と同じにする）
 const TICK_MS = 2 * 60 * 1000; // 株価が動く間隔（ルールの duration.value(2, 'm') と同じ）
 
 function gameTabs(active) {
@@ -1950,7 +2594,23 @@ function adminPage() {
   const err = h("div", { class: "err", role: "alert" });
   const root = h("div");
   view.replaceChildren(h("h1", {}, "管理パネル"), err, root);
-  const S = { users: [], bans: new Map(), roles: new Map(), mods: new Map(), rooms: [], official: [] };
+  // ユーザー検索（owner / admin）。入力欄は作り直さない
+  let allUsers = null, loadingAll = false;   // 検索するときだけ、全員を1回読み込む
+  const userHead = h("h2", {}, "ユーザー"), userList = h("div"), rest = h("div");
+  const search = h("input", { type: "search", placeholder: "名前か @ユーザーID で検索", "aria-label": "ユーザー検索" });
+  search.addEventListener("input", async () => {
+    render();
+    if (!search.value.trim() || allUsers || loadingAll) return;
+    loadingAll = true; render();
+    try {
+      const snap = await getDocs(collection(db, "users"));
+      allUsers = snap.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) }));
+      err.textContent = "";
+    } catch (e) { err.textContent = "検索用の読み込みに失敗しました: " + e.code; }
+    loadingAll = false; render();
+  });
+  root.replaceChildren(userHead, search, userList, rest);
+  const S = { users: [], bans: new Map(), roles: new Map(), mods: new Map(), vip2: new Map(), rooms: [], official: [] };
   const run = (fn) => async () => { try { await fn(); err.textContent = ""; } catch (e) { err.textContent = "失敗しました: " + (e.code || e.message); } };
   const row = (left, ...acts) => h("div", { class: "urow" }, h("div", { class: "who2" }, left), acts);
 
@@ -1992,9 +2652,18 @@ function adminPage() {
   });
 
   function render() {
-    const parts = [h("h2", {}, "ユーザー（" + S.users.length + "人）")];
-    if (!S.users.length) parts.push(h("p", { class: "muted" }, "まだユーザーがいません。"));
-    S.users.forEach((u) => {
+    let parts = [];
+    const norm = (v) => String(v || "").normalize("NFKC").toLowerCase();
+    const q = norm(search.value.trim()).replace(/^@/, "");
+    let shown = S.users;
+    if (q) {
+      const merged = new Map([...(allUsers || []), ...S.users].map((u) => [u.id, u]));   // 新しい情報を優先
+      shown = [...merged.values()].filter((u) => norm(u.name).includes(q) || norm(u.uname).includes(q));
+    }
+    userHead.textContent = q ? "検索結果（" + shown.length + "人）" : "ユーザー（" + S.users.length + "人）";
+    if (q && loadingAll) parts.push(h("p", { class: "muted" }, "全ユーザーを読み込み中…"));
+    else if (!shown.length) parts.push(h("p", { class: "muted" }, q ? "見つかりませんでした。" : "まだユーザーがいません。"));
+    shown.forEach((u) => {
       const isOwnerU = !!OWNER.uid && u.id === OWNER.uid, isAdminU = S.roles.has(u.id), isModU = S.mods.has(u.id), banned = S.bans.has(u.id), self = u.id === user.uid;
       const acts = [];
       if (me.owner) acts.push(h("button", { class: "sm ghost", onclick: () => openPointDialog(u) }, "ポイント"));   // オーナーだけ：ポイントを自由に変える
@@ -2022,8 +2691,19 @@ function adminPage() {
           }) }, isModU ? "モデレーターを解除" : "モデレーターにする"));
         }
       }
+      if (me.owner) {   // オーナーだけ：VIP2の付与・解除
+        const isVip2U = S.vip2.has(u.id);
+        acts.push(h("button", { class: "sm ghost", onclick: run(async () => {
+          if (!isVip2U) { await setDoc(doc(db, "vip2", u.id), { uname: u.uname, show: true, at: serverTimestamp() }); return; }
+          if (!(await askConfirm("@" + u.uname + " のVIP2を解除します。支払ったポイントは自動では戻りません。よろしいですか？"))) return;
+          await deleteDoc(doc(db, "vip2", u.id));
+        }) }, isVip2U ? "VIP2を解除" : "VIP2にする"));
+      }
       parts.push(row([nameTag(u.uname, u.name), banned ? h("span", { class: "tag red" }, "BAN中") : null], acts));
     });
+
+    userList.replaceChildren(...parts);
+    parts = [];
 
     parts.push(h("h2", {}, "公式の部屋"));
     OFFICIAL.forEach((r) => parts.push(row([h("span", { class: "nm" }, r.name), h("span", { class: "tag" }, "公式"), h("span", { class: "uid" }, "固定")], h("a", { href: "#/chat/" + r.code }, "開く"))));
@@ -2056,7 +2736,7 @@ function adminPage() {
           await deleteDoc(doc(db, "rooms", r.id));
         }) }, "部屋を削除"))));
     }
-    root.replaceChildren(...parts.filter(Boolean));
+    rest.replaceChildren(...parts.filter(Boolean));
   }
 
   const onErr = (e) => { err.textContent = "読み込みエラー: " + e.code; };
@@ -2064,6 +2744,7 @@ function adminPage() {
     onSnapshot(query(collection(db, "users"), orderBy("updatedAt", "desc"), limit(200)), (s) => { S.users = s.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) })); render(); }, onErr),
     onSnapshot(collection(db, "bans"), (s) => { S.bans = new Map(s.docs.map((d) => [d.id, d.data()])); render(); }, onErr),
     onSnapshot(collection(db, "roles"), (s) => { S.roles = new Map(s.docs.map((d) => [d.id, d.data()])); render(); }, onErr),
+    onSnapshot(collection(db, "vip2"), (s) => { S.vip2 = new Map(s.docs.map((d) => [d.id, d.data()])); render(); }, onErr),
     onSnapshot(collection(db, "mods"), (s) => { S.mods = new Map(s.docs.map((d) => [d.id, d.data()])); render(); }, onErr),
     onSnapshot(query(collection(db, "officialRooms"), orderBy("createdAt", "asc")), (s) => { S.official = s.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) })); render(); }, onErr),
   ];
