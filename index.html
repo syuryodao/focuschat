@@ -822,7 +822,7 @@ RULES_END
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence, onAuthStateChanged, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, updateProfile, reauthenticateWithCredential, EmailAuthProvider, deleteUser }
+import { initializeAuth, indexedDBLocalPersistence, browserLocalPersistence, browserSessionPersistence, onAuthStateChanged, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut, updateProfile, reauthenticateWithCredential, EmailAuthProvider, deleteUser, updatePassword, GoogleAuthProvider, signInWithPopup, inMemoryPersistence, browserPopupRedirectResolver }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { initializeFirestore, collection, doc, getDoc, getDocs, setDoc, deleteDoc, updateDoc, onSnapshot, query, orderBy, where, limit, serverTimestamp, increment, writeBatch, addDoc }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
@@ -1267,7 +1267,53 @@ onAuthStateChanged(auth, (u) => {
   stopMe = () => { a(); b(); c(); d(); fr(); w(); };
   registerProfile();
   maybeClaimOwner();
+  getDoc(doc(db, "pwReset", u.uid)).then((r) => {
+    if (!r.exists()) return;
+    notify("仮パスワードでログインしています。新しいパスワードに変更してください。");
+    location.hash = "#/account";
+  }).catch(() => {});
 });
+
+/* ---------- 仮パスワードの設定（オーナーだけ） ----------
+   他人のパスワードの変更は、Firebaseプロジェクトの権限を持つGoogleアカウントでの認証が必要（Google側で確認される） */
+let resetAuth = null, gToken = "", gTokenUntil = 0;
+function openResetDialog(u) {
+  const chars = "abcdefghjkmnpqrstuvwxyz23456789";
+  const input = h("input", { type: "text", "aria-label": "仮パスワード", maxlength: "64" });
+  input.value = Array.from(crypto.getRandomValues(new Uint8Array(10)), (n) => chars[n % chars.length]).join("");
+  const msg = h("div", { class: "err", role: "alert" });
+  const dlg = h("dialog");
+  const ok = h("button", { onclick: async () => {
+    const pass = input.value;
+    if (pass.length < 6) { msg.textContent = "6文字以上にしてください。"; return; }
+    ok.disabled = true; msg.textContent = "";
+    try {
+      if (Date.now() > gTokenUntil) {   // ポップアップは、クリックの直後に開く必要がある
+        resetAuth ||= initializeAuth(initializeApp(firebaseConfig, "pwreset"), { persistence: inMemoryPersistence, popupRedirectResolver: browserPopupRedirectResolver });
+        const provider = new GoogleAuthProvider();
+        provider.addScope("https://www.googleapis.com/auth/identitytoolkit");
+        const res = await signInWithPopup(resetAuth, provider);
+        gToken = GoogleAuthProvider.credentialFromResult(res).accessToken;
+        gTokenUntil = Date.now() + 50 * 60 * 1000;
+        await signOut(resetAuth);
+      }
+      const r = await fetch("https://identitytoolkit.googleapis.com/v1/projects/" + firebaseConfig.projectId + "/accounts:update", {
+        method: "POST",
+        headers: { Authorization: "Bearer " + gToken, "Content-Type": "application/json" },
+        body: JSON.stringify({ localId: u.id, password: pass }),
+      });
+      if (!r.ok) { gTokenUntil = 0; throw new Error((await r.json()).error?.message || r.status); }
+      await setDoc(doc(db, "pwReset", u.id), { at: serverTimestamp() });   // 本人に変更を促す目印
+      input.readOnly = true; ok.hidden = true;
+      msg.textContent = "設定しました。上の仮パスワードを本人に伝えてください。";
+    } catch (e) { msg.textContent = "失敗しました: " + (e.code || e.message); ok.disabled = false; }
+  } }, "設定する");
+  dlg.append(h("p", {}, "@" + u.uname + " の仮パスワード"), input, msg,
+    h("div", { class: "row" }, ok, h("button", { class: "ghost", onclick: () => dlg.close() }, "閉じる")));
+  dlg.addEventListener("close", () => dlg.remove());
+  document.body.append(dlg);
+  dlg.showModal();
+}
 
 /* ---------- ルーター ---------- */
 function route() {
@@ -1412,6 +1458,18 @@ function threadPage(id) {
     canMod() ? h("button", { class: "danger sm", onclick: delThread }, "スレッドを削除") : null,
     h("button", { class: "ghost sm", onclick: () => toBottom(smooth()) }, "↓ 最初のレスへ"));
 
+  // コメントの削除（モデレーター以上）：本文と投稿者を上書きして消す。番号は残る
+  const delPost = async (p, no) => {
+    if (!(await askConfirm(no + "番のコメントを削除します。元に戻せません。よろしいですか？"))) return;
+    try {
+      const b = writeBatch(db);
+      b.set(doc(tRef, "posts", p.id), { body: "削除済み", authorId: "", uname: "不明", authorName: "不明", createdAt: p.createdAt, deleted: true });
+      if (p.img) b.delete(doc(db, "images", p.img));
+      await b.commit();
+    } catch (e) { notify("削除に失敗しました: " + e.code); }
+  };
+  const whoTag = (p, ...rest) => p.deleted ? h("span", { class: "muted" }, "ID: 不明") : nameTag(p.uname, p.authorName, ...rest);
+
   let postsData = [];
   const pop = h("div", { class: "pop", hidden: "" });   // アンカーにカーソルを乗せると出るプレビュー
   document.body.append(pop);
@@ -1423,7 +1481,7 @@ function threadPage(id) {
     const show = () => {
       const p = postsData[n - 1];
       pop.replaceChildren(...(p
-        ? [h("div", { class: "head" }, h("span", { class: "no" }, String(n)), nameTag(p.uname, p.authorName)), h("div", { class: "body" }, excerpt(p.body, 200))]
+        ? [h("div", { class: "head" }, h("span", { class: "no" }, String(n)), whoTag(p)), h("div", { class: "body" }, excerpt(p.body, 200))]
         : [h("span", { class: "muted" }, "そのレスはありません")]));
       pop.hidden = false;
       const r = a.getBoundingClientRect();
@@ -1455,8 +1513,9 @@ function threadPage(id) {
     posts.replaceChildren(...postsData.map((p, i) => {   // 番号は古い順に振り、表示は新しい順（大きい番号が上）
       const no = i + 1, back = refs.get(no);
       return h("div", { class: "post", id: "p-" + no },
-        h("div", { class: "head" }, h("span", { class: "no" }, String(no)), nameTag(p.uname, p.authorName, p.authorId), fmt(p.createdAt),
-          h("button", { class: "ghost sm reply", onclick: () => replyTo(no) }, "返信")),
+        h("div", { class: "head" }, h("span", { class: "no" }, String(no)), whoTag(p, p.authorId), fmt(p.createdAt),
+          h("button", { class: "ghost sm reply", onclick: () => replyTo(no) }, "返信"),
+          canMod() && !p.deleted ? h("button", { class: "danger sm", onclick: () => delPost(p, no) }, "削除") : null),
         h("div", { class: "body" }, linkify(p.body, anchor)),
         p.img ? imageNode(p.img) : null,
         back ? h("div", { class: "refs" }, "返信: ", back.map((n) => anchor(n))) : null);
@@ -1474,7 +1533,7 @@ function threadPage(id) {
   }, (e) => { head.textContent = "読み込みエラー: " + e.code; });
   const lzPosts = lazy((snap) => {
     count = snap.size;
-    postsData = snap.docs.map((d) => d.data(snapOpt));
+    postsData = snap.docs.map((d) => ({ ...d.data(snapOpt), id: d.id }));
     renderPosts();   // 新しいレスは一番上に出るので、スクロールは動かさない
   });
   const u2 = onSnapshot(query(collection(tRef, "posts"), orderBy("createdAt", "asc")), lzPosts);
@@ -1745,6 +1804,18 @@ function accountPage() {
   marketHook = () => { renderVip(); renderVip2(); };
   cleanup = () => { unsubVip(); unsubVip2(); };
   const vip2Box = h("div", { class: "box" }, h("b", {}, "VIP2"), vip2Body);
+  // 仮パスワードの人だけに出る、パスワード変更の欄
+  const newPw = h("input", { type: "password", placeholder: "新しいパスワード（6文字以上）", "aria-label": "新しいパスワード", autocomplete: "new-password" });
+  const pwBox = h("div", { class: "box warn", hidden: "" }, h("b", {}, "パスワードを変更してください"), newPw,
+    h("button", { onclick: async () => {
+      if (newPw.value.length < 6) { notify("6文字以上にしてください。"); return; }
+      try {
+        await updatePassword(auth.currentUser, newPw.value);
+        await deleteDoc(doc(db, "pwReset", user.uid));
+        pwBox.hidden = true; notify("パスワードを変更しました。", true);
+      } catch (e) { notify(e.code === "auth/requires-recent-login" ? "一度ログアウトして、仮パスワードでログインし直してください。" : "変更できませんでした: " + e.code); }
+    } }, "変更する"));
+  getDoc(doc(db, "pwReset", user.uid)).then((r) => { pwBox.hidden = !r.exists(); }).catch(() => {});
   const vipBox = h("div", { class: "box" }, h("b", {}, "VIP"), vipBody);
   const iconBox = h("div", { class: "box" }, h("b", {}, "アイコン"),
     h("div", { class: "row", style: "align-items:center;flex-wrap:wrap" }, bigIcon,
@@ -1774,6 +1845,7 @@ function accountPage() {
       h("label", {}, "表示名", nameIn),
       h("button", { onclick: save }, "保存"), msg,
       h("p", { class: "muted" }, "変更した名前は、これからの書き込みに使われます。過去の書き込みの名前は変わりません。")),
+    pwBox,
     vipBox,
     vip2Box,
     iconBox,
@@ -2693,6 +2765,7 @@ function adminPage() {
       }
       if (me.owner) {   // オーナーだけ：VIP2の付与・解除
         const isVip2U = S.vip2.has(u.id);
+        if (u.id !== user.uid) acts.push(h("button", { class: "sm ghost", onclick: () => openResetDialog(u) }, "仮パスワード"));
         acts.push(h("button", { class: "sm ghost", onclick: run(async () => {
           if (!isVip2U) { await setDoc(doc(db, "vip2", u.id), { uname: u.uname, show: true, at: serverTimestamp() }); return; }
           if (!(await askConfirm("@" + u.uname + " のVIP2を解除します。支払ったポイントは自動では戻りません。よろしいですか？"))) return;
