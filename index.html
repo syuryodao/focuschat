@@ -695,6 +695,12 @@ RULES_END
   .tabs button:not(.on) { background: transparent; color: #b4bdff; border-color: var(--line); }
   .tag { display: inline-block; margin-left: 6px; padding: 0 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: var(--focus); color: #1a1300; vertical-align: middle; line-height: 1.7; }
   .tag[hidden] { display: none; }
+  #news { max-width: 760px; margin: 16px auto 0; padding: 0 16px; }
+  #news[hidden] { display: none; }
+  .newsItem { border: 2px solid var(--focus); border-radius: 14px; padding: 16px 20px; margin-bottom: 12px; background: var(--panel); overflow-wrap: anywhere; }
+  .newsItem h2 { margin: 4px 0 8px; font-size: 24px; }
+  .newsItem .body { white-space: pre-wrap; }
+  #navR.unread { color: #ff6b81; font-weight: 700; }
   .tag.admin { background: var(--accent); color: #fff; }
   .tag.mod { background: transparent; color: var(--name); border: 1px solid var(--name); }
   .tag.gray { background: var(--panel2); color: var(--sub); border: 1px solid var(--line); }
@@ -772,10 +778,11 @@ RULES_END
 <body>
 <header><div class="bar">
   <a class="logo" href="#/" aria-label="focusCHAT トップへ"><span>focus</span>CHAT</a>
-  <nav><a id="navT" href="#/">スレッド</a><a id="navC" href="#/chat">オープンチャット</a><a id="navD" href="#/dm" hidden>DM</a><a id="navF" href="#/friends" hidden>フレンド</a><a id="navM" href="#/market" hidden>マーケット</a><a id="navG" href="#/game" hidden>ゲーム</a><a id="navA" href="#/admin" hidden>管理</a><a id="navS" href="#/account" hidden>アカウント設定</a></nav>
+  <nav><a id="navT" href="#/">スレッド</a><a id="navC" href="#/chat">オープンチャット</a><a id="navD" href="#/dm" hidden>DM</a><a id="navF" href="#/friends" hidden>フレンド</a><a id="navM" href="#/market" hidden>マーケット</a><a id="navG" href="#/game" hidden>ゲーム</a><a id="navR" href="#/report" hidden>報告</a><a id="navA" href="#/admin" hidden>管理</a><a id="navS" href="#/account" hidden>アカウント設定</a></nav>
   <span id="userArea"></span>
 </div></header>
 <div id="sync" class="sync" role="status" hidden>サーバーに接続できていません。投稿が他の端末に届いていない可能性があります。通信状態を確認してください。</div>
+<section id="news" aria-label="運営からのお知らせ" hidden></section>
 <main id="view"></main>
 
 <dialog id="authDlg">
@@ -1233,7 +1240,8 @@ $("#authForm").addEventListener("submit", async (e) => {
 });
 
 function renderHeader() {
-  $("#navA").hidden = !(user && isStaff());
+  $("#navA").hidden = !(user && (isStaff() || me.mod));
+  $("#navR").hidden = !user;
   $("#navS").hidden = !user;
   $("#navM").hidden = !user;
   $("#navG").hidden = !user;
@@ -1264,7 +1272,8 @@ onAuthStateChanged(auth, (u) => {
     friendDocs = snap.docs.map((x) => ({ id: x.id, ...x.data(snapOpt) })); updateFriendNav(); friendHook?.();
   }, () => {});
   const w = watchWallet(u);
-  stopMe = () => { a(); b(); c(); d(); fr(); w(); };
+  const rp = watchReplies(u);
+  stopMe = () => { a(); b(); c(); d(); fr(); w(); rp(); };
   registerProfile();
   maybeClaimOwner();
   getDoc(doc(db, "pwReset", u.uid)).then((r) => {
@@ -1315,12 +1324,132 @@ function openResetDialog(u) {
   dlg.showModal();
 }
 
+/* ---------- 運営からのお知らせ（全員に、ページの上に表示） ---------- */
+const newsQuery = () => query(collection(db, "announcements"), orderBy("at", "desc"), limit(5));
+onSnapshot(newsQuery(), (snap) => {
+  const box = $("#news");
+  box.hidden = snap.empty;
+  box.replaceChildren(...snap.docs.map((d) => {
+    const n = d.data(snapOpt);
+    return h("article", { class: "newsItem" }, h("div", { class: "muted" }, "📢 運営からのお知らせ　", fmt(n.at)), h("h2", {}, n.title), h("div", { class: "body" }, n.body));
+  }));
+}, () => {});
+// 管理パネルの投稿・削除欄（admin以上）
+function newsPanel() {
+  const title = h("input", { placeholder: "タイトル（50文字まで）", "aria-label": "お知らせのタイトル", maxlength: "50" });
+  const text = h("textarea", { placeholder: "本文（500文字まで）", "aria-label": "お知らせの本文", maxlength: "500" });
+  const list = h("div");
+  const send = h("button", { onclick: async () => {
+    if (!title.value.trim() || !text.value.trim()) { notify("タイトルと本文を入れてください。"); return; }
+    send.disabled = true;
+    try {
+      await addDoc(collection(db, "announcements"), { title: title.value.trim(), body: text.value.trim(), by: uidOf(), at: serverTimestamp() });
+      title.value = ""; text.value = ""; notify("お知らせを出しました。", true);
+    } catch (e) { notify("投稿できませんでした: " + e.code); }
+    send.disabled = false;
+  } }, "お知らせを出す");
+  const stop = onSnapshot(newsQuery(), (snap) => {
+    list.replaceChildren(...snap.docs.map((d) => h("div", { class: "urow" }, h("div", { class: "who2" }, d.data().title),
+      h("button", { class: "danger sm", onclick: async () => {
+        if (await askConfirm("このお知らせを削除しますか？")) deleteDoc(d.ref).catch((e) => notify("削除に失敗しました: " + e.code));
+      } }, "削除"))));
+  }, (e) => { list.replaceChildren("読み込みエラー: " + e.code); });
+  return { node: h("div", {}, h("h2", {}, "運営からのお知らせ"), h("div", { class: "box" }, title, text, send), list), stop };
+}
+
+/* ---------- 返信の通知 ---------- */
+const notified = new Set();
+const replyUnread = (r) => !!r.repliedAt && (!r.seenAt || r.seenAt.toMillis() < r.repliedAt.toMillis());
+function watchReplies(u) {
+  const nav = $("#navR");
+  const show = (c) => { nav.textContent = c ? "報告 (" + c + ")" : "報告"; nav.classList.toggle("unread", c > 0); };
+  show(0);
+  return onSnapshot(query(collection(db, "reports"), where("uid", "==", u.uid)), (snap) => {
+    const unread = snap.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) })).filter(replyUnread);
+    show(unread.length);
+    const fresh = unread.filter((r) => !notified.has(r.id + r.repliedAt.toMillis()));
+    fresh.forEach((r) => notified.add(r.id + r.repliedAt.toMillis()));
+    if (fresh.length) notify("運営から返信が届きました。「報告」で確認できます。", true);
+  }, () => {});
+}
+
+/* ---------- 管理者への報告 ---------- */
+let reportDraft = "";
+function reportPage() {
+  if (!user) { view.replaceChildren(h("h1", {}, "管理者に報告"), loginPrompt("報告")); return; }
+  const text = h("textarea", { maxlength: "500", placeholder: "困っていることや、報告したい内容（500文字まで）", "aria-label": "報告の内容" });
+  text.value = reportDraft; reportDraft = "";
+  const list = h("div");
+  const send = h("button", { onclick: async () => {
+    const t = text.value.trim();
+    if (!t) return;
+    send.disabled = true;
+    try {
+      await addDoc(collection(db, "reports"), { uid: user.uid, uname: uidOf(), name: myName(), text: t, at: serverTimestamp() });
+      text.value = ""; notify("報告を送りました。", true);
+    } catch (e) { notify("送れませんでした: " + e.code); }
+    send.disabled = false;
+  } }, "送信する");
+  view.replaceChildren(h("h1", {}, "管理者に報告"), h("div", { class: "box" }, text, send), h("h2", {}, "送った報告と返信"), list);
+  const newIds = new Set();   // このページを開いた時点で未読だった返信
+  cleanup = onSnapshot(query(collection(db, "reports"), where("uid", "==", user.uid)), (snap) => {
+    snap.docs.forEach((d) => {   // ページを開いたら既読にする
+      if (!replyUnread(d.data(snapOpt))) return;
+      newIds.add(d.id);
+      updateDoc(d.ref, { seenAt: serverTimestamp() }).catch(() => {});
+    });
+    const items = snap.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) })).sort((a, b) => b.at.toMillis() - a.at.toMillis());
+    list.replaceChildren(...(items.length ? items.map((r) => h("div", { class: "box" },
+      h("div", { class: "muted" }, fmt(r.at)), h("div", { class: "body" }, r.text),
+      r.reply ? h("div", { class: "body" }, newIds.has(r.id) ? h("span", { class: "tag red" }, "新着") : null, h("b", {}, "返信: "), r.reply) : h("div", { class: "muted" }, "返信はまだありません。")))
+      : [h("p", { class: "muted" }, "まだ報告はありません。")]));
+  }, (e) => { list.replaceChildren("読み込みエラー: " + e.code); });
+}
+// 管理パネルの報告欄（モデレーター以上）。返信の入力中の文字は、更新があっても消えない
+function reportsPanel() {
+  const list = h("div"), empty = h("p", { class: "muted" }, "読み込み中…");
+  const cards = new Map();
+  const stop = onSnapshot(query(collection(db, "reports"), orderBy("at", "desc"), limit(100)), (snap) => {
+    empty.textContent = snap.empty ? "報告はありません。" : "";
+    cards.forEach((c, id) => { if (!snap.docs.some((d) => d.id === id)) { c.node.remove(); cards.delete(id); } });
+    let prev = null;
+    snap.docs.forEach((d) => {
+      const r = d.data(snapOpt);
+      let c = cards.get(d.id);
+      if (!c) {
+        const info = h("div"), input = h("textarea", { maxlength: "500", placeholder: "返信を書く", "aria-label": "返信" });
+        input.value = r.reply || "";
+        const btn = h("button", { class: "sm", onclick: async () => {
+          const t = input.value.trim();
+          if (!t) return;
+          try {
+            await updateDoc(d.ref, { reply: t, repliedBy: uidOf(), repliedAt: serverTimestamp() });
+            notify("返信しました。", true);
+          } catch (e) { notify("返信できませんでした: " + e.code); }
+        } }, "返信する");
+        const del = isStaff() ? h("button", { class: "danger sm", onclick: async () => {
+          if (await askConfirm("この報告を削除しますか？")) deleteDoc(d.ref).catch((e) => notify("削除に失敗しました: " + e.code));
+        } }, "削除") : null;
+        c = { info, node: h("div", { class: "box" }, info, input, h("div", { class: "row" }, btn, del)) };
+        cards.set(d.id, c);
+      }
+      c.info.replaceChildren(h("div", { class: "head" }, nameTag(r.uname, r.name), fmt(r.at),
+        h("span", { class: r.reply ? "tag gray" : "tag red" }, r.reply ? "返信済み（@" + r.repliedBy + "）" : "未返信")),
+        h("div", { class: "body" }, r.text));
+      const next = prev ? prev.nextSibling : list.firstChild;
+      if (c.node !== next) list.insertBefore(c.node, next);
+      prev = c.node;
+    });
+  }, (e) => { empty.textContent = "読み込みエラー: " + e.code; });
+  return { node: h("div", {}, h("h2", {}, "報告"), empty, list), stop };
+}
+
 /* ---------- ルーター ---------- */
 function route() {
   cleanup(); cleanup = () => {}; routeTok++; dmHook = null; friendHook = null; marketHook = null;
   clearTimeout(syncTimer); $("#sync").hidden = true;
   const [p, arg] = location.hash.slice(2).split("/");
-  $("#navT").classList.toggle("on", p !== "chat" && p !== "admin" && p !== "account" && p !== "dm" && p !== "friends" && p !== "market" && p !== "game");
+  $("#navT").classList.toggle("on", p !== "chat" && p !== "report" && p !== "admin" && p !== "account" && p !== "dm" && p !== "friends" && p !== "market" && p !== "game");
   $("#navG").classList.toggle("on", p === "game");
   $("#navM").classList.toggle("on", p === "market");
   $("#navF").classList.toggle("on", p === "friends");
@@ -1331,6 +1460,8 @@ function route() {
   if (p === "t" && arg) return threadPage(arg);
   if (p === "chat" && arg) return roomPage(decodeURIComponent(arg).toUpperCase());
   if (p === "chat") return chatTop();
+  $("#navR").classList.toggle("on", p === "report");
+  if (p === "report") return reportPage();
   if (p === "admin") return adminPage();
   if (p === "account") return accountPage();
   if (p === "dm" && arg) return dmPage(decodeURIComponent(arg).toLowerCase());
@@ -1515,7 +1646,11 @@ function threadPage(id) {
       return h("div", { class: "post", id: "p-" + no },
         h("div", { class: "head" }, h("span", { class: "no" }, String(no)), whoTag(p, p.authorId), fmt(p.createdAt),
           h("button", { class: "ghost sm reply", onclick: () => replyTo(no) }, "返信"),
-          canMod() && !p.deleted ? h("button", { class: "danger sm", onclick: () => delPost(p, no) }, "削除") : null),
+          canMod() && !p.deleted ? h("button", { class: "danger sm", onclick: () => delPost(p, no) }, "削除") : null,
+          user && !p.deleted ? h("button", { class: "ghost sm", onclick: () => {
+            reportDraft = "スレッド「" + (head.firstChild?.textContent || "") + "」の" + no + "番について：";
+            location.hash = "#/report";
+          } }, "報告") : null),
         h("div", { class: "body" }, linkify(p.body, anchor)),
         p.img ? imageNode(p.img) : null,
         back ? h("div", { class: "refs" }, "返信: ", back.map((n) => anchor(n))) : null);
@@ -2662,10 +2797,18 @@ async function bulkPoints(mode, n, onProgress) {
 
 /* ---------- 管理パネル（owner / admin） ---------- */
 function adminPage() {
+  if (user && me.mod && !isStaff()) {   // モデレーターは、報告の欄だけ
+    const only = reportsPanel();
+    view.replaceChildren(h("h1", {}, "管理パネル"), only.node);
+    cleanup = only.stop;
+    return;
+  }
   if (!user || !isStaff()) { view.replaceChildren(h("h1", {}, "管理パネル"), h("p", { class: "muted" }, "権限がありません。")); return; }
   const err = h("div", { class: "err", role: "alert" });
   const root = h("div");
-  view.replaceChildren(h("h1", {}, "管理パネル"), err, root);
+  const reports = reportsPanel();
+  const news = newsPanel();
+  view.replaceChildren(h("h1", {}, "管理パネル"), err, news.node, reports.node, root);
   // ユーザー検索（owner / admin）。入力欄は作り直さない
   let allUsers = null, loadingAll = false;   // 検索するときだけ、全員を1回読み込む
   const userHead = h("h2", {}, "ユーザー"), userList = h("div"), rest = h("div");
@@ -2824,7 +2967,7 @@ function adminPage() {
   if (isStaff()) {
     subs.push(onSnapshot(query(collection(db, "rooms"), orderBy("createdAt", "desc"), limit(100)), (s) => { S.rooms = s.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) })); render(); }, onErr));
   }
-  cleanup = () => subs.forEach((f) => f());
+  cleanup = () => { subs.forEach((f) => f()); reports.stop(); news.stop(); };
   render();
 }
 </script>
