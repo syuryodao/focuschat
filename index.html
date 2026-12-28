@@ -51,8 +51,10 @@
   label { display: block; font-size: 13px; color: var(--sub); } label input { margin-top: 4px; color: var(--ink); font-size: 15px; }
   .box { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 18px; }
   .box > * + * { margin-top: 10px; }
-  .ad-slot { width: 100%; max-width: 1200px; margin: 16px auto; overflow: hidden; text-align: center; }
+  .ad-slot { width: 100%; max-width: 960px; margin: 8px auto; overflow: hidden; text-align: center; }
   .ad-slot iframe, .ad-slot img { max-width: 100%; }
+  .threads li.ad-row { display: block; padding: 2px 0; border: 0; }
+  .threads li.ad-row::after { display: none; }
   .row { display: flex; gap: 8px; }
   .muted { color: var(--sub); font-size: 13px; }
   .err { color: #ff8a8a; font-size: 14px; min-height: 1.2em; }
@@ -199,7 +201,6 @@
 </div></header>
 <div id="sync" class="sync" role="status" hidden>サーバーに接続できていません。投稿が他の端末に届いていない可能性があります。通信状態を確認してください。</div>
 <section id="news" aria-label="運営からのお知らせ" hidden></section>
-<div class="ad-slot" aria-label="広告"><script src="https://ad-proxoo.mga-yume.workers.dev/tag.js" data-size="1200x300" async></script></div>
 <main id="view"></main>
 
 <dialog id="authDlg">
@@ -316,10 +317,9 @@ function h(tag, attrs = {}, ...kids) {
   for (const c of kids.flat(Infinity)) if (c != null) e.append(c);
   return e;
 }
-function adSlot() {
-  return h("div", { class: "ad-slot", "aria-label": "広告" },
-    h("script", { src: "https://ad-proxoo.mga-yume.workers.dev/tag.js", "data-size": "1200x300", async: "" }));
-}
+const sharedAdSlot = h("div", { class: "ad-slot", "aria-label": "広告" },
+  h("script", { src: "https://ad-proxoo.mga-yume.workers.dev/tag.js", "data-size": "1200x300", async: "" }));
+function adSlot() { return sharedAdSlot; }
 const fmt = (ts) => ts ? ts.toDate().toLocaleString("ja-JP", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
 // 名前 + @ユーザーID（IDはルールで本人確認済み）。オーナーにはバッジ
 const nameTag = (uname, name, uid) => [
@@ -811,7 +811,7 @@ function reportPage() {
     } catch (e) { notify("送れませんでした: " + e.code); }
     send.disabled = false;
   } }, "送信する");
-  view.replaceChildren(h("h1", {}, "管理者に報告"), adSlot(), h("div", { class: "box" }, text, send), h("h2", {}, "送った報告と返信"), list);
+  view.replaceChildren(h("h1", {}, "管理者に報告"), h("div", { class: "box" }, text, send), h("h2", {}, "送った報告と返信"), list);
   const newIds = new Set();   // このページを開いた時点で未読だった返信
   cleanup = onSnapshot(query(collection(db, "reports"), where("uid", "==", user.uid)), (snap) => {
     snap.docs.forEach((d) => {   // ページを開いたら既読にする
@@ -902,6 +902,7 @@ const loginPrompt = (what) => h("div", { class: "box" },
 /* ---------- スレッド一覧 ---------- */
 function threadList() {
   const list = h("ul", { class: "threads" });
+  const threadAdRow = h("li", { class: "ad-row" }, adSlot());
   const err = h("div", { class: "err", role: "alert" });
   const title = h("input", { maxlength: "60", placeholder: "スレッドのタイトル", "aria-label": "スレッドのタイトル" });
   const body = h("textarea", { maxlength: String(MAX_LEN), placeholder: "最初の書き込み（>>1）", "aria-label": "最初の書き込み" });
@@ -929,7 +930,7 @@ function threadList() {
   const pinList = h("ul", { class: "threads" });
   const pinWrap = h("div", { hidden: "" }, h("h2", {}, "固定されたスレッド"), pinList);
   const listHead = h("h2", { hidden: "" }, "すべてのスレッド");
-  view.replaceChildren(h("h1", {}, "スレッド一覧"), adSlot(), form, pinWrap, listHead, list);
+  view.replaceChildren(h("h1", {}, "スレッド一覧"), form, pinWrap, listHead, list);
 
   const li = (d, pinned) => {
     const t = d.data(snapOpt);
@@ -945,7 +946,9 @@ function threadList() {
     pinList.replaceChildren(...pins.map((d) => li(d, true)));
     pinWrap.hidden = listHead.hidden = !pins.length;
     const rest = mainDocs.filter((d) => !pinIds.has(d.id));
-    list.replaceChildren(...(rest.length ? rest.map((d) => li(d, false))
+    const rows = rest.map((d) => li(d, false));
+    if (rows.length >= 3) rows.splice(2, 0, threadAdRow);
+    list.replaceChildren(...(rows.length ? rows
       : [h("li", { class: "muted" }, pins.length ? "ほかのスレッドはありません。" : "まだスレッドがありません。最初の1つを立ててみましょう。")]));
   };
   const onErr = (e) => list.replaceChildren(h("li", { class: "err" }, "読み込みエラー: " + e.code + "（Firestoreのルールを確認）"));
@@ -1078,7 +1081,7 @@ function threadPage(id) {
     }).reverse());
   };
 
-  view.replaceChildren(h("a", { href: "#/" }, "← スレッド一覧"), head, tools, formBox, adSlot(), posts);
+  view.replaceChildren(h("a", { href: "#/" }, "← スレッド一覧"), head, tools, formBox, posts);
   renderForm(); renderTools();
 
   const u1 = onSnapshot(tRef, (d) => {
@@ -1131,11 +1134,11 @@ function chatTop() {
 
   view.replaceChildren(
     h("h1", {}, "オープンチャット"),
-    adSlot(),
     h("h2", { class: "muted" }, "公式の部屋"),
     officialBox,
     h("h2", { class: "muted", style: "margin-top:18px" }, "参加中のルーム"),
     joinedBox,
+    adSlot(),
     h("div", { class: "box", style: "margin-top:16px" }, h("b", {}, "部屋コードで入る"),
       h("div", { class: "row" }, codeIn, h("button", { onclick: join }, "入る"))),
     blocked() ? banBanner() : h("div", { class: "box" }, h("b", {}, "新しい部屋をつくる"), nameIn,
@@ -1222,7 +1225,6 @@ async function roomPage(code) {
   view.replaceChildren(
     h("a", { href: "#/chat" }, "← 部屋の一覧"),
     h("h1", {}, name, official ? " " : "", official ? h("span", { class: "badge" }, "公式") : null),
-    adSlot(),
     official ? null : h("p", {}, h("span", { class: "muted" }, "部屋コード: "), h("span", { class: "codebox" }, code, copyBtn)),
     log, replyBar, blocked() ? banBanner() : h("div", {}, h("div", { class: "row", style: "margin-top:8px" }, input, h("button", { onclick: send }, "送信")), inCount, pick.node));
 
@@ -1464,7 +1466,7 @@ function dmInbox() {
   view.replaceChildren(h("h1", {}, "DM"),
     h("div", { class: "box" }, h("b", {}, "ユーザーIDでDMを始める"), h("div", { class: "row" }, idIn, h("button", { onclick: start }, "開く")), err,
       h("p", { class: "muted" }, "書き込みやチャットの「@ユーザーID」を押しても、DMを始められます。DMは、2人以外は読めません（管理者も読めません）。")),
-    list);
+    list, adSlot());
   dmHook = render; render();
 }
 
@@ -1820,7 +1822,7 @@ function casinoPage() {
     h("button", { type: "button", class: "seg", onclick: () => { amt.value = String(Math.max(1, Math.min(MAX_BET, wallet ? wallet.balance : 1))); showChips(); } }, "全額（上限まで）"));
   amt.addEventListener("input", showChips);
   showChips();
-  view.replaceChildren(h("h1", {}, "ゲーム"), gameTabs("casino"), adSlot(),
+  view.replaceChildren(h("h1", {}, "ゲーム"), gameTabs("casino"),
     h("div", { class: "box" }, h("div", {}, "ポイント残高: ", bal, "　　掛け金の上限: ", fmtN(MAX_BET) + "pt")),
     tabs, info,
     blocked() ? banBanner() : h("div", { class: "box" }, h("b", {}, "掛け金"), chips, h("label", {}, "ほかの金額（pt）", amt), h("div", { style: "margin-top:10px" }, go)),
@@ -1850,7 +1852,7 @@ function rankPage() {
       })));
     } catch (e) { list.replaceChildren(h("p", { class: "err" }, "読み込みエラー: " + e.code)); }
   }
-  view.replaceChildren(h("h1", {}, "ゲーム"), gameTabs("rank"), adSlot(), tabs, list,
+  view.replaceChildren(h("h1", {}, "ゲーム"), gameTabs("rank"), tabs, list,
     h("p", { class: "muted" }, "金持ちランキングは、ポイントの残高（株の評価額は含みません）。勝利数は、カジノで勝った回数です。上位20人を表示します。"));
   load();
 }
@@ -1989,7 +1991,7 @@ function stockPage() {
   const t1 = setInterval(tick, 4000), t2 = setInterval(updateAll, 1000);
   cleanup = () => { u1(); u2(); clearInterval(t1); clearInterval(t2); };
 
-  view.replaceChildren(h("h1", {}, "ゲーム"), gameTabs("stock"), adSlot(),
+  view.replaceChildren(h("h1", {}, "ゲーム"), gameTabs("stock"),
     h("div", { class: "box" }, h("div", {}, "ポイント残高: ", bal),
       h("p", { class: "muted" }, "株価は、2分ごとに、1〜2%、上がるか下がるかします（ランダム）。このページを誰かが開いている間だけ、動きます。売買には、手数料が1%かかります（買いは+1%、売りは-1%）。株価が1.5ポイントより下がると「倒産」して、買えなくなります。"),
       h("div", { class: "row", style: "flex-wrap:wrap;align-items:center" },
@@ -2031,8 +2033,8 @@ function marketPage(arg) {
 
 function marketBrowse() {
   const list = h("div", { class: "rooms" });
-  view.replaceChildren(h("h1", {}, "マーケット"), marketTabs("browse"), adSlot(),
-    h("p", { class: "muted" }, "ポイントを使って、URLを売り買いできます。ポイントは、はじめてのログインと、毎日のログインでもらえます。"), list);
+  view.replaceChildren(h("h1", {}, "マーケット"), marketTabs("browse"),
+    h("p", { class: "muted" }, "ポイントを使って、URLを売り買いできます。ポイントは、はじめてのログインと、毎日のログインでもらえます。"), list, adSlot());
   const lzItems = lazy((snap) => {
     list.replaceChildren(...(snap.empty ? [h("p", { class: "muted" }, "まだ出品がありません。")] : snap.docs.map((d) => itemRow(d.id, d.data(snapOpt)))));
   });
@@ -2065,7 +2067,7 @@ function marketNew() {
       location.hash = "#/market/" + ref.id;
     } catch (e) { err.textContent = "出品に失敗しました: " + e.code; }
   };
-  view.replaceChildren(h("h1", {}, "出品する"), marketTabs("new"), adSlot(),
+  view.replaceChildren(h("h1", {}, "出品する"), marketTabs("new"),
     blocked() ? banBanner() : h("div", { class: "box" },
       h("label", {}, "商品名", title), h("label", {}, "説明（省略可）", desc), descCount,
       h("label", {}, "価格（pt）", price), h("label", {}, "売るURL", url),
