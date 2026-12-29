@@ -430,12 +430,24 @@ function watchSync(snap) {
   if (snap.metadata.fromCache) syncTimer = setTimeout(() => { el.hidden = false; }, 4000);
   else el.hidden = true;
 }
-// 「>>番号」を、押せるアンカーに変換する（文字はテキストとして扱うので安全）
+// URLと「>>番号」を、文字をHTMLとして解釈せずアンカーに変換する
 function linkify(text, makeAnchor) {
   const out = []; let last = 0;
-  for (const m of text.matchAll(/>>(\d{1,4})/g)) {
+  for (const m of text.matchAll(/https?:\/\/[^\s<>"']+|www\.[^\s<>"']+|>>(\d{1,4})/gi)) {
     if (m.index > last) out.push(text.slice(last, m.index));
-    out.push(makeAnchor(+m[1]));
+    if (m[0].startsWith(">>")) {
+      out.push(makeAnchor ? makeAnchor(+m[1]) : m[0]);
+      last = m.index + m[0].length;
+      continue;
+    }
+    let urlText = m[0];
+    while (/[.,!?;:。、，！？）」』】］｝）]$/u.test(urlText)) urlText = urlText.slice(0, -1);
+    const href = urlText.startsWith("www.") ? "https://" + urlText : urlText;
+    let valid = false;
+    try { valid = ["http:", "https:"].includes(new URL(href).protocol); } catch {}
+    if (!valid || !urlText) { out.push(m[0]); last = m.index + m[0].length; continue; }
+    out.push(h("a", { href, target: "_blank", rel: "noopener noreferrer" }, urlText));
+    if (urlText.length < m[0].length) out.push(m[0].slice(urlText.length));
     last = m.index + m[0].length;
   }
   if (last < text.length) out.push(text.slice(last));
@@ -756,7 +768,7 @@ onSnapshot(newsQuery(), (snap) => {
   box.hidden = snap.empty;
   box.replaceChildren(...snap.docs.map((d) => {
     const n = d.data(snapOpt);
-    return h("article", { class: "newsItem" }, h("div", { class: "muted" }, "📢 運営からのお知らせ　", fmt(n.at)), h("h2", {}, n.title), h("div", { class: "body" }, n.body));
+    return h("article", { class: "newsItem" }, h("div", { class: "muted" }, "📢 運営からのお知らせ　", fmt(n.at)), h("h2", {}, n.title), h("div", { class: "body" }, linkify(n.body)));
   }));
 }, () => {});
 // 管理パネルの投稿・削除欄（admin以上）
@@ -825,8 +837,8 @@ function reportPage() {
     });
     const items = snap.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) })).sort((a, b) => b.at.toMillis() - a.at.toMillis());
     list.replaceChildren(...(items.length ? items.map((r) => h("div", { class: "box" },
-      h("div", { class: "muted" }, fmt(r.at)), h("div", { class: "body" }, r.text),
-      r.reply ? h("div", { class: "body" }, newIds.has(r.id) ? h("span", { class: "tag red" }, "新着") : null, h("b", {}, "返信: "), r.reply) : h("div", { class: "muted" }, "返信はまだありません。")))
+      h("div", { class: "muted" }, fmt(r.at)), h("div", { class: "body" }, linkify(r.text)),
+      r.reply ? h("div", { class: "body" }, newIds.has(r.id) ? h("span", { class: "tag red" }, "新着") : null, h("b", {}, "返信: "), linkify(r.reply)) : h("div", { class: "muted" }, "返信はまだありません。")))
       : [h("p", { class: "muted" }, "まだ報告はありません。")]));
   }, (e) => { list.replaceChildren("読み込みエラー: " + e.code); });
 }
@@ -860,7 +872,7 @@ function reportsPanel() {
       }
       c.info.replaceChildren(h("div", { class: "head" }, nameTag(r.uname, r.name), fmt(r.at),
         h("span", { class: r.reply ? "tag gray" : "tag red" }, r.reply ? "返信済み（@" + r.repliedBy + "）" : "未返信")),
-        h("div", { class: "body" }, r.text));
+        h("div", { class: "body" }, linkify(r.text)));
       const next = prev ? prev.nextSibling : list.firstChild;
       if (c.node !== next) list.insertBefore(c.node, next);
       prev = c.node;
@@ -1357,7 +1369,7 @@ async function roomPage(code) {
           blocked() ? null : h("button", { class: "ghost sm", onclick: () => { reply = { id: d.id, name: m.name, text: m.text }; showReply(); } }, "返信"),
           isStaff() ? h("button", { class: "ghost sm", onclick: () => deleteMsg(d) }, "削除") : null),
         quote,
-        h("div", { class: "body" }, m.text),
+        h("div", { class: "body" }, linkify(m.text)),
         m.img ? imageNode(m.img) : null);
     }));
     if (nearBottom || snap.metadata.hasPendingWrites) log.scrollTop = log.scrollHeight;
@@ -1622,7 +1634,7 @@ async function dmPage(other) {
         return h("div", { class: "msg" + (m.uname === meId ? " mine" : "") },
           h("span", { class: "nm" }, m.name), h("time", {}, fmt(m.createdAt)),
           m.uname === meId ? h("span", { class: "mtools" }, h("button", { class: "ghost sm", onclick: () => deleteDoc(d.ref).catch((e) => notify("削除に失敗しました: " + e.code)) }, "削除")) : null,
-          h("div", { class: "body" }, m.text));
+          h("div", { class: "body" }, linkify(m.text)));
       }));
     if (nearBottom || snap.metadata.hasPendingWrites) log.scrollTop = log.scrollHeight;
     // 相手のメッセージを開いたら既読にする
@@ -2258,7 +2270,7 @@ function marketItem(id) {
       h("h1", {}, it.title, it.status === "sold" ? h("span", { class: "tag gray" }, "SOLD") : null),
       h("div", { class: "box" }, h("div", { class: "price big" }, fmtN(it.price) + "pt"),
         h("div", { class: "muted" }, "出品者: ", nameTag(it.sellerUname, it.sellerName)),
-        it.desc ? h("div", { class: "body" }, it.desc) : null)];
+        it.desc ? h("div", { class: "body" }, linkify(it.desc)) : null)];
     if (it.status === "selling") {
       if (mine) parts.push(h("div", { class: "box" }, h("button", { class: "danger", onclick: () => removeItem("出品を取り下げます。よろしいですか？", "#/market/me") }, "出品を取り下げる")));
       else parts.push(h("div", { class: "box" }, h("div", { class: "muted" }, "あなたの残高: ", bal),
