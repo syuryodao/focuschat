@@ -106,6 +106,10 @@
   .codebox button { font-family: sans-serif; letter-spacing: 0; }
 
   dialog { border: 1px solid var(--line); border-radius: 14px; padding: 20px; width: min(400px, 92vw); background: var(--panel); color: var(--ink); }
+  dialog.casino-history-dialog { width: min(760px, 92vw); max-height: 85vh; overflow-y: auto; padding: 14px 18px; }
+  .casino-history-header { position: sticky; top: -14px; z-index: 2; display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    margin: -14px -18px 14px; padding: 10px 18px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .casino-history-header h2 { margin: 0; }
   dialog::backdrop { background: rgba(3, 6, 18, .7); backdrop-filter: blur(3px); }
   dialog form > * + * { margin-top: 12px; }
   .tabs { display: flex; gap: 6px; }
@@ -863,6 +867,113 @@ function reportsPanel() {
     });
   }, (e) => { empty.textContent = "読み込みエラー: " + e.code; });
   return { node: h("div", {}, h("h2", {}, "報告"), empty, list), stop };
+}
+
+async function deleteCasinoHistoryEntry(collectionName, id) {
+  if (!(await askConfirm("このカジノ履歴を削除します。削除した記録は元に戻せません。よろしいですか？"))) return false;
+  try {
+    await deleteDoc(doc(db, collectionName, id));
+    notify("カジノ履歴を削除しました。", true);
+    return true;
+  } catch (e) {
+    notify("履歴を削除できませんでした: " + e.code);
+    return false;
+  }
+}
+
+async function showUserCasinoHistory(userInfo) {
+  const dialog = h("dialog", { class: "casino-history-dialog" });
+  const content = h("div");
+  dialog.append(h("div", { class: "casino-history-header" },
+    h("h2", {}, "@" + userInfo.uname + " のカジノ履歴"),
+    h("button", { type: "button", class: "ghost sm", onclick: () => dialog.close() }, "閉じる")), content);
+  dialog.addEventListener("close", () => dialog.remove(), { once: true });
+  dialog.addEventListener("click", (e) => { if (e.target === dialog) dialog.close(); });
+  document.body.append(dialog);
+  dialog.showModal();
+  content.replaceChildren(h("p", { class: "muted" }, "履歴を読み込み中…"));
+
+  const [results] = await Promise.all([
+    Promise.allSettled([
+      getDocs(query(collection(db, "bets"), where("uid", "==", userInfo.id))),
+      getDocs(query(collection(db, "casinoErrors"), where("uid", "==", userInfo.id))),
+    ]),
+    new Promise((resolve) => setTimeout(resolve, 500)),
+  ]);
+  const failed = results.find((r) => r.status === "rejected");
+  if (failed) {
+    content.replaceChildren(h("p", { class: "err" }, "履歴を読み込めませんでした: " + (failed.reason?.code || failed.reason?.message)));
+    return;
+  }
+
+  const [betSnap, errorSnap] = results.map((r) => r.value);
+  const bets = betSnap.docs.map((d) => ({ id: d.id, ...d.data(snapOpt), kind: "bet" }));
+  const betsById = new Map(bets.map((r) => [r.id, r]));
+  const records = [
+    ...bets,
+    ...errorSnap.docs.map((d) => ({ id: d.id, ...d.data(snapOpt), kind: "error" })),
+  ].sort((a, b) => (b.at?.toMillis?.() || 0) - (a.at?.toMillis?.() || 0));
+  const renderRecords = () => {
+    if (!records.length) {
+      content.replaceChildren(h("p", { class: "muted" }, "カジノの履歴はありません。"));
+      return;
+    }
+    content.replaceChildren(...records.map((r) => {
+    const gameName = GAME_DEFS.find((g) => g.id === r.game)?.name || r.game;
+    const remove = h("button", { class: "danger sm", onclick: async () => {
+      if (await deleteCasinoHistoryEntry(r.kind === "error" ? "casinoErrors" : "bets", r.id)) {
+        records.splice(records.indexOf(r), 1);
+        if (r.kind === "bet") betsById.delete(r.id);
+        renderRecords();
+      }
+    } }, "履歴を削除");
+    if (r.kind === "error") {
+      const bet = r.betId ? betsById.get(r.betId) : null;
+      let result = h("div", { class: "muted" }, r.betId
+        ? "関連する賭け記録がないため、損益を計算できません。"
+        : "賭けが確定していないエラーのため、損益を計算できません。");
+      if (bet) {
+        const pay = payoutOf(bet.game, bet.a, bet.b, bet.amount, bet.at);
+        const net = pay - bet.amount;
+        const outcome = net > 0 ? "勝ち +" + fmtN(net) + "pt"
+          : net < 0 ? "負け -" + fmtN(-net) + "pt" : "引き分け ±0pt";
+        result = h("div", {}, "関連する賭けの損益: ", outcome,
+          bet.settled ? "" : "（未精算。残高への反映は未確認）");
+      }
+      return h("div", { class: "box" },
+        h("div", { class: "head" }, fmt(r.at), h("span", { class: "tag red" }, "エラー申告（自己申告）")),
+        h("div", {}, gameName, "　掛け金: ", fmtN(r.amount), "pt　エラー: ", r.code),
+        r.betId ? h("div", { class: "muted" }, "関連する賭け記録: ", r.betId) : null,
+        result, remove);
+    }
+    const pay = payoutOf(r.game, r.a, r.b, r.amount, r.at);
+    const net = pay - r.amount;
+    const outcome = net > 0 ? "勝ち +" + fmtN(net) + "pt"
+      : net < 0 ? "負け -" + fmtN(-net) + "pt" : "引き分け ±0pt";
+    return h("div", { class: "box" },
+      h("div", { class: "head" }, fmt(r.at), r.settled
+        ? h("span", { class: "tag" + (net < 0 ? " gray" : "") }, outcome)
+        : h("span", { class: "tag red" }, "未精算（エラーの可能性）")),
+      h("div", {}, gameName, "　掛け金: ", fmtN(r.amount), "pt　配当: ", fmtN(pay), "pt　損益: ", outcome),
+      !r.settled ? h("div", { class: "muted" }, "計算上の結果です。まだ払い戻しは確認できていません。") : null,
+      remove);
+    }));
+  };
+  renderRecords();
+}
+
+function casinoUsersPanel() {
+  const list = h("div"), status = h("p", { class: "muted" }, "ユーザーを読み込み中…");
+  const stop = onSnapshot(query(collection(db, "users"), orderBy("updatedAt", "desc"), limit(200)), (snap) => {
+    status.textContent = snap.empty ? "ユーザーはいません。" : "";
+    list.replaceChildren(...snap.docs.map((d) => {
+      const u = { id: d.id, ...d.data(snapOpt) };
+      return h("div", { class: "urow" },
+        h("div", { class: "who2" }, nameTag(u.uname, u.name)),
+        h("button", { class: "sm ghost", onclick: () => showUserCasinoHistory(u) }, "カジノの履歴を表示する"));
+    }));
+  }, (e) => { status.textContent = "ユーザーを読み込めませんでした: " + e.code; });
+  return { node: h("div", {}, h("h2", {}, "ユーザー"), status, list), stop };
 }
 
 /* ---------- ルーター ---------- */
@@ -1753,13 +1864,28 @@ async function settleBet(ref, amount, pay) {
   b.update(doc(db, "wallets", user.uid), { balance: increment(pay), lastSettle: ref.id, wins: increment(pay > amount ? 1 : 0) });
   await b.commit();
 }
+async function recordCasinoError(game, amount, code, betId = "") {
+  try {
+    await addDoc(collection(db, "casinoErrors"), {
+      uid: user.uid, uname: uidOf(), game, amount,
+      code: String(code || "unknown").slice(0, 80), betId, at: serverTimestamp(),
+    });
+  } catch (e) {
+    console.warn("casino error log:", e.code || e.message);
+  }
+}
 // 前回、精算できなかった勝ち分があれば、受け取る
 async function settleOld() {
   const s = await getDocs(query(collection(db, "bets"), where("uid", "==", user.uid), where("settled", "==", false), limit(20)));
   let got = 0;
   for (const d of s.docs) {
-    const x = d.data(), pay = payoutOf(x.game, x.a, x.b, x.amount, x.at);
-    if (pay > 0) { await settleBet(d.ref, x.amount, pay); got += pay; } else await updateDoc(d.ref, { settled: true });
+    const x = d.data();
+    try {
+      const pay = payoutOf(x.game, x.a, x.b, x.amount, x.at);
+      if (pay > 0) { await settleBet(d.ref, x.amount, pay); got += pay; } else await updateDoc(d.ref, { settled: true });
+    } catch (e) {
+      await recordCasinoError(x.game, x.amount, e.code || e.message, d.id);
+    }
   }
   if (got > 0) notify("前回、受け取れなかった勝ち分 " + fmtN(got) + "pt を受け取りました。", true);
 }
@@ -1797,10 +1923,11 @@ function casinoPage() {
     busy = true; go.disabled = true;
     result.replaceChildren(h("span", { class: "muted" }, "勝負中…"));
     const game = gid, a = sel.a, b = sel.b;
+    let betRef = null;
     try {
-      const ref = doc(collection(db, "bets"));
+      const ref = betRef = doc(collection(db, "bets"));
       const batch = writeBatch(db);
-      batch.set(ref, { uid: user.uid, game, a, b, amount, at: serverTimestamp(), settled: false });
+      batch.set(ref, { uid: user.uid, uname: uidOf(), game, a, b, amount, at: serverTimestamp(), settled: false });
       batch.update(doc(db, "wallets", user.uid), { balance: increment(-amount), lastBet: ref.id, lastBetAt: serverTimestamp() });
       await batch.commit();                      // 掛け金を払う（この時刻で、結果が決まる）
       const at = (await getDoc(ref)).data().at;   // サーバーが決めた時刻
@@ -1809,8 +1936,9 @@ function casinoPage() {
       result.replaceChildren(h("div", { class: "gres" }, RESULT_VIEW[game](s, a, b)),
         h("div", { class: "verdict " + (net > 0 ? "win" : net === 0 ? "draw" : "lose") },
           net > 0 ? "勝ち！ +" + fmtN(net) + "pt" : net === 0 ? "引き分け（掛け金が戻ります）" : "負け… -" + fmtN(-net) + "pt"));
-      if (pay > 0) await settleBet(ref, amount, pay); else await updateDoc(ref, { settled: true }).catch(() => {});
+      if (pay > 0) await settleBet(ref, amount, pay); else await updateDoc(ref, { settled: true });
     } catch (e) {
+      await recordCasinoError(game, amount, e.code || e.message, betRef?.id || "");
       result.replaceChildren(h("span", { class: "err" }, "エラー: " + (e.code || e.message) + "（勝った分は、ページを開き直すと、自動で受け取ります）"));
     } finally { busy = false; setTimeout(() => { go.disabled = false; }, 3000); }
   }
@@ -2223,10 +2351,11 @@ async function bulkPoints(mode, n, onProgress) {
 
 /* ---------- 管理パネル（owner / admin） ---------- */
 function adminPage() {
-  if (user && me.mod && !isStaff()) {   // モデレーターは、報告の欄だけ
+  if (user && me.mod && !isStaff()) {   // モデレーターは、報告とユーザー別カジノ履歴だけ
     const only = reportsPanel();
-    view.replaceChildren(h("h1", {}, "管理パネル"), only.node);
-    cleanup = only.stop;
+    const users = casinoUsersPanel();
+    view.replaceChildren(h("h1", {}, "管理パネル"), only.node, users.node);
+    cleanup = () => { only.stop(); users.stop(); };
     return;
   }
   if (!user || !isStaff()) { view.replaceChildren(h("h1", {}, "管理パネル"), h("p", { class: "muted" }, "権限がありません。")); return; }
@@ -2307,6 +2436,7 @@ function adminPage() {
     shown.forEach((u) => {
       const isOwnerU = !!OWNER.uid && u.id === OWNER.uid, isAdminU = S.roles.has(u.id), isModU = S.mods.has(u.id), banned = S.bans.has(u.id), self = u.id === user.uid;
       const acts = [];
+      acts.push(h("button", { class: "sm ghost", onclick: () => showUserCasinoHistory(u) }, "カジノの履歴を表示する"));
       if (me.owner) acts.push(h("button", { class: "sm ghost", onclick: () => openPointDialog(u) }, "ポイント"));   // オーナーだけ：ポイントを自由に変える
       if (!isOwnerU && !self) {
         if (me.owner || !isAdminU) {  // admin は、他の admin をBANできない（オーナーと自分も対象外）
@@ -2393,7 +2523,7 @@ function adminPage() {
   if (isStaff()) {
     subs.push(onSnapshot(query(collection(db, "rooms"), orderBy("createdAt", "desc"), limit(100)), (s) => { S.rooms = s.docs.map((d) => ({ id: d.id, ...d.data(snapOpt) })); render(); }, onErr));
   }
-  cleanup = () => { subs.forEach((f) => f()); reports.stop(); news.stop(); };
+  cleanup = () => { subs.forEach((f) => f()); reports.stop(); casino.stop(); news.stop(); };
   render();
 }
 </script>
